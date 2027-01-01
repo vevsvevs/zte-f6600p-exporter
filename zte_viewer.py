@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Read-only export workspace with opt-in previews of sensitive local files."""
+"""Compact, local-only file workspace for the desktop workbench."""
 from __future__ import annotations
 
 import codecs
 import os
 import re
 import stat
+import subprocess
 import sys
+import tkinter as tk
 from pathlib import Path
-
-from PyQt5.QtCore import Qt, QProcess, QUrl, pyqtSignal
-from PyQt5.QtGui import QDesktopServices, QFontDatabase, QTextCursor, QTextDocument
-from PyQt5.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
-    QVBoxLayout, QWidget,
-)
+from tkinter import filedialog, font, messagebox, ttk
 
 from zte_backup import MAX_CONFIG_SIZE
 from zte_files import safe_write
@@ -85,10 +80,10 @@ def _preview_text(data: bytes, xml: bool) -> str:
         return data.decode('utf-8-sig', 'replace')
 
 
-def preserve_xml_copy(source: Path) -> Path:
+def preserve_xml_copy(source: Path, *, explicit_xml: bool = False) -> Path:
     """Create a uniquely named, private, byte-exact copy before editing."""
-    if source.name != WEB_XML:
-        raise ValueError('Only the WEB XML is supported here')
+    if not _rebuildable_xml(source, explicit_xml=explicit_xml):
+        raise ValueError('Only WEB XML files can be edited here')
     data, truncated = _bounded_read(source, MAX_CONFIG_SIZE)
     if truncated:
         raise ValueError('WEB XML exceeds the configuration size limit')
@@ -103,16 +98,14 @@ def preserve_xml_copy(source: Path) -> Path:
     raise ValueError('Could not allocate a unique original XML copy')
 
 
-def _plain_label(text: str = '', name: str = '') -> QLabel:
-    label = QLabel(text)
-    label.setObjectName(name)
-    label.setTextFormat(Qt.PlainText)
-    label.setWordWrap(True)
-    return label
+
+def _rebuildable_xml(path: Path, *, explicit_xml: bool = False) -> bool:
+    """The native Telnet database is not a WEB backup source."""
+    return (explicit_xml or path.suffix.casefold() == '.xml') and path.name.casefold() != 'telnet_dbase.xml'
 
 
 def _describe_size(path: Path) -> str:
-    size = path.stat().st_size
+    size = path.lstat().st_size
     if size < 1024:
         return f'{size:,} bytes'
     if size < 1024 * 1024:
@@ -120,300 +113,409 @@ def _describe_size(path: Path) -> str:
     return f'{size / (1024 * 1024):,.1f} MiB'
 
 
-class ExportBrowser(QWidget):
-    """Inspect an export directory and continue the XML -> WEB backup workflow.
+def workspace_files(folder: Path, extra: Path | None = None) -> list[Path]:
+    """List known outputs plus the single explicitly opened local XML/CFG."""
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    found = [folder / name for name in EXPORT_FILES if _regular_file(folder / name)]
+    found.extend(path for path in sorted(folder.glob('*_repacked.cfg'), key=lambda p: p.name.casefold())
+                 if _regular_file(path))
+    if extra and extra.parent == folder and extra not in found and _regular_file(extra):
+        found.append(extra)
+    return found
 
-    This widget never contacts the router and never reads preview contents until
-    the user explicitly reveals the selected file. Rebuild delegates to the main
-    application's existing validated file workflow.
+
+def _set_enabled(widget: ttk.Widget, enabled: bool) -> None:
+    widget.state(('!disabled',) if enabled else ('disabled',))
+
+
+def _open_directory(folder: Path) -> None:
+    if sys.platform == 'win32':
+        os.startfile(str(folder))
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', str(folder)])
+    else:
+        subprocess.Popen(['xdg-open', str(folder)])
+
+
+class WorkspaceView(ttk.Frame):
+    """Inspect local files. Content is exposed only after an explicit reveal.
+
+    This widget handles no networking or backup creation. The application owns
+    the job and calls ``set_path`` after it completes; rebuilding is delegated
+    to ``on_rebuild(Path)``.
     """
 
-    rebuild_requested = pyqtSignal(object)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, master, on_rebuild, on_status):
+        super().__init__(master)
+        self.on_rebuild, self.on_status = on_rebuild, on_status
         self.folder: Path | None = None
         self._selected: Path | None = None
-        self._preferred: Path | None = None
         self._extra: Path | None = None
-        self._revealed = False
-        self._truncated = False
+        self._extra_kind: str | None = None
+        self._paths: dict[str, Path] = {}
+        self._section_indices: dict[str, str] = {}
+        self._busy = self._revealed = self._truncated = False
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self._title_font = font.nametofont('TkDefaultFont').copy()
+        self._title_font.configure(size=14, weight='bold')
+        self._heading_font = font.nametofont('TkDefaultFont').copy()
+        self._heading_font.configure(weight='bold')
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(10)
-        self.path_label = _plain_label('No export folder selected', 'hint')
-        self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        top = QHBoxLayout()
-        top.addWidget(self.path_label, 1)
-        self.open_folder_button = QPushButton('Open folder')
-        self.open_folder_button.clicked.connect(self.open_folder)
-        top.addWidget(self.open_folder_button)
-        self.refresh_button = QPushButton('Refresh')
-        self.refresh_button.clicked.connect(self.refresh)
-        top.addWidget(self.refresh_button)
-        outer.addLayout(top)
+        self.empty = ttk.Frame(self)
+        self.empty.columnconfigure(0, weight=1)
+        self.empty.rowconfigure(0, weight=1)
+        self.empty.rowconfigure(3, weight=1)
+        ttk.Label(self.empty, text='No configuration open', font=self._title_font).grid(
+            row=1, column=0, pady=(0, 7))
+        ttk.Label(self.empty, text='Connect to the router to export, or open a backup or XML file.',
+                  foreground='#56616d', wraplength=480, justify='center').grid(row=2, column=0)
+        self.empty.grid(row=0, column=0, sticky='nsew')
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        self.files = QListWidget()
-        self.files.setAccessibleName('Export files')
-        self.files.setMinimumWidth(155)
-        self.files.setAlternatingRowColors(True)
-        self.files.currentItemChanged.connect(self._selection_changed)
-        splitter.addWidget(self.files)
+        self.workspace = ttk.Frame(self)
+        self.workspace.columnconfigure(0, weight=1)
+        self.workspace.rowconfigure(1, weight=1)
+        top = ttk.Frame(self.workspace)
+        top.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        top.columnconfigure(0, weight=1)
+        self.folder_var = tk.StringVar(master=self)
+        self.folder_entry = ttk.Entry(top, textvariable=self.folder_var, state='readonly')
+        self.folder_entry.grid(row=0, column=0, sticky='ew', padx=(0, 6))
+        self.open_folder_button = ttk.Button(top, text='Open in Explorer', command=self.open_folder)
+        self.open_folder_button.grid(row=0, column=1, padx=(0, 6))
+        self.refresh_button = ttk.Button(top, text='Refresh', command=self.refresh)
+        self.refresh_button.grid(row=0, column=2)
 
-        detail = QWidget()
-        layout = QVBoxLayout(detail)
-        layout.setContentsMargins(4, 0, 0, 0)
-        layout.setSpacing(7)
-        self.file_title = _plain_label('Select a file', 'field')
-        self.file_description = _plain_label('', 'hint')
-        layout.addWidget(self.file_title)
-        layout.addWidget(self.file_description)
-        reveal_row = QHBoxLayout()
-        self.visibility = _plain_label('', 'hint')
-        reveal_row.addWidget(self.visibility, 1)
-        self.reveal_button = QPushButton('Show contents')
-        self.reveal_button.clicked.connect(self._toggle_preview)
-        reveal_row.addWidget(self.reveal_button)
-        layout.addLayout(reveal_row)
+        # Lightweight responsive two-column layout instead of cards or a rail.
+        panes = ttk.Frame(self.workspace)
+        panes.grid(row=1, column=0, sticky='nsew')
+        panes.columnconfigure(1, weight=1)
+        panes.rowconfigure(0, weight=1)
+        left = ttk.Frame(panes, padding=(0, 0, 8, 0))
+        left.grid(row=0, column=0, sticky='nsw')
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(1, weight=1)
+        ttk.Label(left, text='Files', font=self._heading_font).grid(
+            row=0, column=0, sticky='w', pady=(0, 5))
+        self.files = ttk.Treeview(left, show='tree', selectmode='browse', height=7)
+        self.files.column('#0', width=174, minwidth=125, stretch=False)
+        self.files.grid(row=1, column=0, sticky='nsew')
+        list_scroll = ttk.Scrollbar(left, orient='vertical', command=self.files.yview)
+        list_scroll.grid(row=1, column=1, sticky='ns')
+        list_horizontal = ttk.Scrollbar(left, orient='horizontal', command=self.files.xview)
+        list_horizontal.grid(row=2, column=0, sticky='ew')
+        self.files.configure(yscrollcommand=list_scroll.set, xscrollcommand=list_horizontal.set)
+        self.files.bind('<<TreeviewSelect>>', self._selection_changed)
 
-        self.search_row = QWidget()
-        search_layout = QHBoxLayout(self.search_row)
-        search_layout.setContentsMargins(0, 0, 0, 0)
-        search_layout.setSpacing(6)
-        self.search = QLineEdit()
-        self.search.setAccessibleName('Find text in selected file')
-        self.search.setPlaceholderText('Find in preview')
-        self.search.returnPressed.connect(self.find_next)
-        self.search.textChanged.connect(self._search_changed)
-        search_layout.addWidget(self.search, 1)
-        self.previous_button = QPushButton('Previous')
-        self.previous_button.clicked.connect(self.find_previous)
-        self.next_button = QPushButton('Next')
-        self.next_button.clicked.connect(self.find_next)
-        search_layout.addWidget(self.previous_button)
-        search_layout.addWidget(self.next_button)
-        layout.addWidget(self.search_row)
+        detail = ttk.Frame(panes, padding=(8, 0, 0, 0))
+        detail.grid(row=0, column=1, sticky='nsew')
+        detail.columnconfigure(0, weight=1)
+        detail.rowconfigure(5, weight=1)
+        self.file_title = ttk.Label(detail, text='Select a file', font=self._heading_font)
+        self.file_title.grid(row=0, column=0, sticky='w')
+        self.file_description = ttk.Label(detail, foreground='#56616d')
+        self.file_description.grid(row=1, column=0, sticky='w', pady=(2, 8))
+        actions = ttk.Frame(detail)
+        actions.grid(row=2, column=0, sticky='ew', pady=(0, 7))
+        self.reveal_button = ttk.Button(actions, text='Show contents', command=self._toggle_preview)
+        self.reveal_button.pack(side='left')
+        self.xml_actions = ttk.Frame(actions)
+        self.edit_button = ttk.Button(self.xml_actions, text='Edit XML…', command=self._edit_xml)
+        self.edit_button.pack(side='left', padx=(0, 6))
+        self.rebuild_button = ttk.Button(self.xml_actions, text='Build backup…', command=self._request_rebuild)
+        self.rebuild_button.pack(side='left')
+        self.xml_actions.pack(side='left', padx=(6, 0))
 
-        self.sections = QComboBox()
-        self.sections.setAccessibleName('Report sections')
-        self.sections.currentIndexChanged.connect(self._jump_section)
-        layout.addWidget(self.sections)
-        self.preview = QPlainTextEdit()
-        self.preview.setAccessibleName('Read-only file preview')
-        self.preview.setReadOnly(True)
-        self.preview.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self.preview.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
-        self.preview.setPlaceholderText('Select a file to inspect its contents.')
-        layout.addWidget(self.preview, 1)
-        self.search_status = _plain_label('', 'hint')
-        layout.addWidget(self.search_status)
-        splitter.addWidget(detail)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([200, 500])
-        outer.addWidget(splitter, 1)
+        self.search_row = ttk.Frame(detail)
+        self.search_row.columnconfigure(1, weight=1)
+        ttk.Label(self.search_row, text='Find:').grid(row=0, column=0, sticky='w', padx=(0, 4))
+        self.search_var = tk.StringVar(master=self)
+        self.search = ttk.Entry(self.search_row, textvariable=self.search_var)
+        self.search.grid(row=0, column=1, sticky='ew', padx=(0, 4))
+        self.search.bind('<Return>', lambda _event: self.find_next())
+        self.search_var.trace_add('write', self._search_changed)
+        self.previous_button = ttk.Button(self.search_row, text='Prev', width=5, command=self.find_previous)
+        self.previous_button.grid(row=0, column=2, padx=(0, 4))
+        self.next_button = ttk.Button(self.search_row, text='Next', width=5, command=self.find_next)
+        self.next_button.grid(row=0, column=3)
+        self.search_row.grid(row=3, column=0, sticky='ew', pady=(0, 5))
+        self.sections = ttk.Combobox(detail, state='readonly', width=24)
+        self.sections.bind('<<ComboboxSelected>>', self._jump_section)
+        self.sections.grid(row=4, column=0, sticky='ew', pady=(0, 5))
 
-        self.status = _plain_label('', 'status')
-        outer.addWidget(self.status)
-        actions = QHBoxLayout()
-        self.edit_button = QPushButton('Edit WEB XML…')
-        self.edit_button.setToolTip('Preserve the current XML as a separate copy before opening the original.')
-        self.edit_button.clicked.connect(self._edit_xml)
-        actions.addWidget(self.edit_button)
-        actions.addStretch()
-        self.rebuild_button = QPushButton('Rebuild WEB backup…')
-        self.rebuild_button.setObjectName('primary')
-        self.rebuild_button.clicked.connect(self._request_rebuild)
-        actions.addWidget(self.rebuild_button)
-        outer.addLayout(actions)
-        self._sync_actions()
+        text_frame = ttk.Frame(detail, borderwidth=1, relief='solid')
+        text_frame.grid(row=5, column=0, sticky='nsew')
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        textfont = font.nametofont('TkFixedFont').copy()
+        textfont.configure(size=10)
+        self._preview_font = textfont  # keep Tcl font live
+        self.preview = tk.Text(text_frame, wrap='none', state='disabled', undo=False,
+                               height=5, width=20, font=textfont, highlightthickness=0,
+                               borderwidth=0, padx=7, pady=6, exportselection=False)
+        self.preview.grid(row=0, column=0, sticky='nsew')
+        self.vscroll = ttk.Scrollbar(text_frame, orient='vertical', command=self.preview.yview)
+        self.vscroll.grid(row=0, column=1, sticky='ns')
+        self.hscroll = ttk.Scrollbar(text_frame, orient='horizontal', command=self.preview.xview)
+        self.hscroll.grid(row=1, column=0, sticky='ew')
+        self.preview.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.hscroll.set)
+        self.preview.bind('<Control-a>', self._select_all)
+        self.preview.bind('<Control-f>', self._focus_find)
+        self.placeholder = ttk.Label(text_frame, justify='center', anchor='center', wraplength=300,
+                                     foreground='#56616d', padding=12)
+        self.placeholder.grid(row=0, column=0, columnspan=2, rowspan=2, sticky='nsew')
+        self.search_status = ttk.Label(detail, foreground='#56616d', wraplength=385)
+        self.search_status.grid(row=6, column=0, sticky='w', pady=(4, 0))
         self.clear_preview()
-
-    def set_path(self, path: Path) -> None:
-        """Select an existing export folder or an explicitly produced .cfg file."""
-        self.clear_preview()
-        self.folder = self._preferred = self._extra = None
-        path = Path(path).absolute()
-        if not path.is_symlink() and path.is_dir():
-            self.folder = path.resolve()
-        elif path.suffix.lower() == '.cfg' and _regular_file(path):
-            self.folder = path.parent.resolve()
-            self._preferred = self._extra = self.folder / path.name
-        self.path_label.setText(str(self.folder) if self.folder else 'No valid export folder selected')
-        self.path_label.setToolTip(str(self.folder or ''))
-        self.refresh()
-
-    def _workspace_files(self) -> list[Path]:
-        if self.folder is None or self.folder.is_symlink() or not self.folder.is_dir():
-            return []
-        found = [self.folder / name for name in EXPORT_FILES if _regular_file(self.folder / name)]
-        # Only known export products and rebuilt backups, not unrelated local files.
-        for path in sorted(self.folder.glob('*_repacked.cfg'), key=lambda p: p.name.casefold()):
-            if _regular_file(path):
-                found.append(path)
-        if self._extra and self._extra not in found and _regular_file(self._extra):
-            found.append(self._extra)
-        return found
-
-    def refresh(self) -> None:
-        previous = self._preferred or self._selected
-        self.clear_preview()
-        self.files.clear()
-        try:
-            paths = self._workspace_files()
-        except OSError:
-            paths = []
-            self.status.setText('Could not read the selected folder.')
-        else:
-            self.status.setText('' if paths else 'No export files found in this folder.')
-        selected = 0
-        for i, path in enumerate(paths):
-            item = QListWidgetItem(path.name)
-            item.setData(Qt.UserRole, str(path))
-            item.setToolTip(EXPORT_FILES.get(path.name, 'Encrypted WEB backup'))
-            self.files.addItem(item)
-            if path == previous:
-                selected = i
-        self._preferred = None
-        if paths:
-            self.files.setCurrentRow(selected)
-        else:
-            self._selection_changed(None, None)
         self._sync_actions()
 
-    def _current_path(self) -> Path | None:
+    @property
+    def current_path(self) -> Path | None:
         path = self._selected
         if (path is None or self.folder is None or path.parent != self.folder
                 or self.folder.is_symlink() or not _regular_file(path)):
             return None
         return path
 
-    def _web_xml(self) -> Path | None:
-        if self.folder is not None and not self.folder.is_symlink():
-            path = self.folder / WEB_XML
-            if _regular_file(path):
-                return path
-        return None
+    def _kind(self, path: Path) -> str:
+        # The controller has already recognized an explicitly opened XML by
+        # signature when its extension is not .xml.
+        if path == self._extra and self._extra_kind:
+            return self._extra_kind
+        return path.suffix.casefold().lstrip('.')
+
+    def _is_web_xml(self, path: Path) -> bool:
+        return _rebuildable_xml(path, explicit_xml=self._kind(path) == 'xml')
+
+    def set_path(self, path: Path, *, kind: str | None = None) -> None:
+        """Load a folder, a directly opened XML, or a newly created CFG.
+
+        Unrelated files in that folder are never traversed or displayed.
+        """
+        self.clear_preview()
+        self.folder = self._selected = self._extra = self._extra_kind = None
+        path = Path(path).absolute()
+        try:
+            if not path.is_symlink() and path.is_dir():
+                self.folder = path.resolve()
+            elif (kind == 'xml' or path.suffix.casefold() in ('.xml', '.cfg', '.txt')) and _regular_file(path):
+                self.folder = path.parent.resolve()
+                self._extra = self.folder / path.name
+                self._extra_kind = kind if kind == 'xml' else None
+        except OSError:
+            pass
+        if self.folder is None:
+            self.workspace.grid_remove()
+            self.empty.grid()
+            self.on_status('Could not open the selected location.')
+            self.refresh()
+            return
+        self.empty.grid_remove()
+        self.workspace.grid(row=0, column=0, sticky='nsew')
+        self.folder_var.set(str(self.folder))
+        self.refresh(preferred=self._extra)
+
+    def refresh(self, preferred: Path | None = None) -> None:
+        if self._busy:
+            return
+        previous = preferred or self._selected
+        self.clear_preview()
+        self._selected = None
+        children = self.files.get_children()
+        if children:
+            self.files.delete(*children)
+        self._paths.clear()
+        try:
+            paths = workspace_files(self.folder, self._extra) if self.folder is not None else []
+        except OSError:
+            paths = []
+            self.on_status('Could not read the selected folder.')
+        for i, path in enumerate(paths):
+            item = f'file{i}'
+            self._paths[item] = path
+            self.files.insert('', 'end', iid=item, text=path.name)
+        selected = next((item for item, path in self._paths.items() if path == previous), None)
+        if self._paths:
+            selected = selected or next(iter(self._paths))
+            self.files.selection_set(selected)
+            self.files.focus(selected)
+            self.files.see(selected)
+        else:
+            self.file_title.configure(text='No export files')
+            self.file_description.configure(text='')
+            self.placeholder.configure(text='Choose an export folder, WEB backup or XML file.')
+        self._selection_changed()
+        self._sync_actions()
+
+    def _selection_changed(self, _event=None) -> None:
+        selected = self.files.selection()
+        path = self._paths.get(selected[0]) if selected else None
+        if path == self._selected:
+            return
+        self._selected = path
+        self.clear_preview()
+        valid = self.current_path
+        if valid is None:
+            self.file_title.configure(text='Select a file')
+            self.file_description.configure(text='')
+        else:
+            self.file_title.configure(text=valid.name)
+            description = EXPORT_FILES.get(valid.name)
+            if description is None:
+                description = {'xml': 'WEB XML configuration', 'cfg': 'Encrypted WEB backup',
+                               'txt': 'Text report'}.get(self._kind(valid), 'Configuration')
+            try:
+                size = _describe_size(valid)
+            except OSError:
+                size = 'Unavailable'
+            self.file_description.configure(text=f'{description}  ·  {size}')
+        self._sync_actions()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        if busy:
+            self.clear_preview()
+        self._sync_actions()
 
     def _sync_actions(self) -> None:
         exists = bool(self.folder and self.folder.is_dir() and not self.folder.is_symlink())
-        self.open_folder_button.setEnabled(exists)
-        self.refresh_button.setEnabled(exists)
-        has_xml = self._web_xml() is not None
-        self.edit_button.setEnabled(has_xml)
-        self.rebuild_button.setEnabled(has_xml)
-        path = self._current_path()
-        self.reveal_button.setEnabled(bool(path and path.suffix.lower() in ('.xml', '.txt')))
-
-    def _selection_changed(self, current, previous) -> None:
-        self.clear_preview()
-        self._selected = Path(current.data(Qt.UserRole)) if current else None
-        path = self._current_path()
-        if path is None:
-            self.file_title.setText('Select a file')
-            self.file_description.setText('')
+        _set_enabled(self.open_folder_button, exists and not self._busy)
+        _set_enabled(self.refresh_button, exists and not self._busy)
+        path = self.current_path
+        can_rebuild = path is not None and self._is_web_xml(path)
+        if can_rebuild:
+            self.xml_actions.pack(side='left', padx=(6, 0))
         else:
-            self.file_title.setText(path.name)
-            try:
-                size = _describe_size(path)
-            except OSError:
-                size = 'Unavailable'
-            self.file_description.setText(f'{EXPORT_FILES.get(path.name, "Encrypted WEB backup")} · {size}')
-        self.clear_preview()
-        self._sync_actions()
+            self.xml_actions.pack_forget()
+        _set_enabled(self.edit_button, can_rebuild and not self._busy)
+        _set_enabled(self.rebuild_button, can_rebuild and not self._busy)
+        can_reveal = path is not None and self._kind(path) in ('xml', 'txt')
+        _set_enabled(self.reveal_button, can_reveal and not self._busy)
+
+    def _set_preview_text(self, text: str) -> None:
+        self.preview.configure(state='normal')
+        self.preview.delete('1.0', 'end')
+        # Present newlines consistently, without touching on-disk bytes.
+        self.preview.insert('1.0', text.replace('\r\n', '\n').replace('\r', '\n'))
+        self.preview.configure(state='disabled')
+        self.preview.mark_set('insert', '1.0')
+        self.preview.xview_moveto(0)
+        self.preview.yview_moveto(0)
 
     def clear_preview(self) -> None:
-        """Hide contents on page changes, file selection changes, and refresh."""
+        """Clear the text and search query before changing source or selection."""
         self._revealed = self._truncated = False
-        self.preview.clear()
-        self.search.clear()
-        self.search_status.clear()
-        self.sections.clear()
-        self.sections.hide()
-        self.search_row.hide()
-        self.reveal_button.setText('Show contents')
-        if self._selected and self._selected.suffix.lower() == '.cfg':
-            self.visibility.setText('Encrypted WEB backup')
-            self.preview.setPlaceholderText('Use the router’s WEB restore page with the password you chose when packing.')
-        elif self._selected:
-            self.visibility.setText('Contents hidden for privacy')
-            self.preview.setPlaceholderText('This file may contain passwords or device identifiers.')
+        self._set_preview_text('')
+        self.search_var.set('')
+        self.sections.set('')
+        self.sections.configure(values=())
+        self._section_indices.clear()
+        self.sections.grid_remove()
+        self.search_row.grid_remove()
+        self.search_status.configure(text='')
+        self.reveal_button.configure(text='Show contents')
+        path = self.current_path
+        if path and self._kind(path) == 'cfg':
+            self.placeholder.configure(text='Encrypted WEB backup.\nRestore it on the router using its WEB restore page.')
+        elif path:
+            self.placeholder.configure(text='Contents hidden.\nThe file may contain passwords or device identifiers.')
         else:
-            self.visibility.clear()
-            self.preview.setPlaceholderText('Select a file to inspect its contents.')
+            self.placeholder.configure(text='Select a file to inspect its contents.')
+        self.placeholder.grid()
+        self.placeholder.lift()
+        self.search_status.configure(text='')
+        self._search_changed()
 
     def _toggle_preview(self) -> None:
+        if self._busy:
+            return
         if self._revealed:
             self.clear_preview()
             return
-        path = self._current_path()
-        if path is None or path.suffix.lower() not in ('.xml', '.txt'):
-            self.status.setText('File is no longer available. Refresh the workspace.')
+        path = self.current_path
+        if path is None or self._kind(path) not in ('xml', 'txt'):
+            self.on_status('File is no longer available. Refresh the workspace.')
             return
-        self.status.clear()
         try:
             data, truncated = _bounded_read(path, PREVIEW_LIMIT)
         except (OSError, ValueError):
-            self.status.setText('Could not read this file. Refresh the workspace or check permissions.')
+            self.on_status('Could not read this file. Refresh the workspace or check permissions.')
             return
         self._revealed, self._truncated = True, truncated
-        self.preview.setPlainText(_preview_text(data, path.suffix.lower() == '.xml'))
-        self.preview.moveCursor(QTextCursor.Start)
-        self.visibility.setText('Contents visible')
-        self.reveal_button.setText('Hide contents')
-        self.search_row.show()
-        if path.name == 'webcfg_creds.txt':
-            self.sections.blockSignals(True)
-            self.sections.addItem('Jump to report section…', None)
-            # Include only section headings; no parsing or execution of the file.
-            for line in self.preview.toPlainText().splitlines():
-                heading = re.fullmatch(r'=== (.{1,80}) ===', line)
-                if heading:
-                    self.sections.addItem(heading.group(1), line)
-                    if self.sections.count() > 40:
+        self._set_preview_text(_preview_text(data, self._kind(path) == 'xml'))
+        self.reveal_button.configure(text='Hide contents')
+        self.placeholder.grid_remove()
+        self.search_row.grid()
+        if path.name.casefold() == 'webcfg_creds.txt':
+            for i, line in enumerate(self.preview.get('1.0', 'end-1c').splitlines(), 1):
+                match = re.fullmatch(r'=== (.{1,80}) ===', line)
+                if match and match.group(1) not in self._section_indices:
+                    self._section_indices[match.group(1)] = f'{i}.0'
+                    if len(self._section_indices) >= 40:
                         break
-            self.sections.blockSignals(False)
-            self.sections.setVisible(self.sections.count() > 1)
+            if self._section_indices:
+                self.sections.configure(values=tuple(self._section_indices))
+                self.sections.set('Jump to report section…')
+                self.sections.grid()
         self._search_changed()
 
-    def _jump_section(self, index: int) -> None:
-        if not self._revealed or index <= 0:
+    def _jump_section(self, _event=None) -> None:
+        if not self._revealed:
             return
-        heading = self.sections.itemData(index)
-        if heading:
-            cursor = self.preview.document().find(heading, 0, QTextDocument.FindCaseSensitively)
-            if not cursor.isNull():
-                self.preview.setTextCursor(cursor)
-                self.preview.ensureCursorVisible()
+        index = self._section_indices.get(self.sections.get())
+        if index:
+            self.preview.tag_remove('sel', '1.0', 'end')
+            self.preview.tag_add('sel', index, f'{index} lineend')
+            self.preview.mark_set('insert', index)
+            self.preview.see(index)
 
     def _search_changed(self, *_args) -> None:
-        enabled = self._revealed and bool(self.search.text())
-        self.previous_button.setEnabled(enabled)
-        self.next_button.setEnabled(enabled)
-        self.search_status.setText('Preview limited to the first 2 MiB. Open the full file in a text editor.'
-                                   if self._revealed and self._truncated else '')
+        enabled = self._revealed and bool(self.search_var.get())
+        _set_enabled(self.previous_button, enabled)
+        _set_enabled(self.next_button, enabled)
+        self.search_status.configure(text=self._preview_note())
+
+    def _preview_note(self) -> str:
+        return 'Preview limited to the first 2 MiB. Open the full file separately.' if (
+            self._revealed and self._truncated) else ''
+
+    def _select_all(self, _event=None):
+        if self._revealed:
+            self.preview.tag_add('sel', '1.0', 'end-1c')
+        return 'break'
+
+    def _focus_find(self, _event=None):
+        if self._revealed:
+            self.search.focus_set()
+            self.search.selection_range(0, 'end')
+        return 'break'
 
     def _find(self, backwards: bool) -> None:
-        query = self.search.text()
+        query = self.search_var.get()
         if not self._revealed or not query:
             return
-        flags = QTextDocument.FindBackward if backwards else QTextDocument.FindFlags()
-        cursor = self.preview.textCursor()
-        if self.preview.find(query, flags):
-            self._search_changed()
+        try:
+            start = self.preview.index('sel.first' if backwards else 'sel.last')
+        except tk.TclError:
+            start = self.preview.index('insert')
+        count = tk.IntVar(master=self)
+        first, last = '1.0', 'end-1c'
+        kwargs = {'backwards': backwards, 'nocase': True, 'count': count}
+        bound, wrap_from = (first, last) if backwards else (last, first)
+        found = self.preview.search(query, start, stopindex=bound, **kwargs)
+        if not found:
+            found = self.preview.search(query, wrap_from, stopindex=bound, **kwargs)
+        if not found:
+            self.search_status.configure(text='No match in preview.' + (
+                ' Only the first 2 MiB are shown.' if self._truncated else ''))
             return
-        self.preview.moveCursor(QTextCursor.End if backwards else QTextCursor.Start)
-        if self.preview.find(query, flags):
-            self._search_changed()
-            return
-        self.preview.setTextCursor(cursor)
-        message = 'No match in preview.'
-        if self._truncated:
-            message += ' Only the first 2 MiB are shown.'
-        self.search_status.setText(message)
+        end = self.preview.index(f'{found}+{count.get()}c')
+        self.preview.tag_remove('sel', '1.0', 'end')
+        self.preview.tag_add('sel', found, end)
+        self.preview.mark_set('insert', found if backwards else end)
+        self.preview.see(found)
+        self._search_changed()
 
     def find_next(self) -> None:
         self._find(False)
@@ -422,49 +524,49 @@ class ExportBrowser(QWidget):
         self._find(True)
 
     def open_folder(self) -> None:
-        if (self.folder and self.folder.is_dir() and not self.folder.is_symlink()
-                and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder)))):
-            self.status.setText('Could not open this folder in the file manager.')
+        if self._busy or self.folder is None or self.folder.is_symlink() or not self.folder.is_dir():
+            return
+        try:
+            _open_directory(self.folder)
+        except (OSError, ValueError):
+            self.on_status('Could not open this folder in the file manager.')
 
     def _request_rebuild(self) -> None:
-        source = self._web_xml()
-        if source is not None:
+        source = self.current_path
+        if not self._busy and source is not None and self._is_web_xml(source):
             self.clear_preview()
-            self.rebuild_requested.emit(source)
+            self.on_rebuild(source)
         else:
-            self.status.setText('WEB XML not found. Refresh the workspace.')
+            self.on_status('Select a WEB XML file to build a backup.')
 
     def _editor(self) -> str:
         if sys.platform == 'win32':
-            # Opening .xml through the default association often starts a browser.
+            # The default .xml association often opens a browser, not an editor.
             return str(Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'notepad.exe')
-        editor, _ = QFileDialog.getOpenFileName(self, 'Choose a text editor', '/usr/bin')
-        return editor
+        return filedialog.askopenfilename(parent=self, title='Choose a text editor', initialdir='/usr/bin')
 
     def _edit_xml(self) -> None:
-        source = self._web_xml()
-        if source is None:
-            self.status.setText('WEB XML not found. Refresh the workspace.')
+        source = self.current_path
+        if self._busy or source is None or not self._is_web_xml(source):
+            self.on_status('Select a WEB XML file to edit.')
             return
-        if QMessageBox.question(self, 'Edit WEB XML',
-                'Save a byte-exact copy of the current XML, then open the original for editing?\n\n'
-                'Keep the original XML encoding. Editing this file does not change the router.',
-                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+        if not messagebox.askyesno('Edit WEB XML',
+                'Save a byte-exact copy of this XML, then open the original for editing?\n\n'
+                'Keep the original XML encoding. Editing this file does not change the router.', parent=self):
             return
         editor = self._editor()
         if not editor:
             return
         try:
-            copy = preserve_xml_copy(source)
+            copy = preserve_xml_copy(source, explicit_xml=self._kind(source) == 'xml')
         except (OSError, ValueError):
-            self.status.setText('Could not preserve a copy of the XML; editor was not started.')
+            self.on_status('Could not preserve a copy of the XML; editor was not started.')
             return
         self.clear_preview()
-        # No shell interpolation: the editor receives just the selected file path.
+        # Pass argv directly. The selected filename is never shell-interpolated.
         try:
-            launched = QProcess.startDetached(editor, [str(source)])
-            ok = launched[0] if isinstance(launched, tuple) else launched
+            subprocess.Popen([editor, str(source)])
         except (OSError, ValueError):
-            ok = False
-        self.status.setText(f'Saved {copy.name}. Edit the original in your editor, then refresh.' if ok else
-                            f'Saved {copy.name}, but could not start the editor. Open the original manually.')
+            self.on_status(f'Saved {copy.name}, but could not start the editor. Open the original manually.')
+        else:
+            self.on_status(f'Saved {copy.name}. Edit the original in your editor, then refresh.')

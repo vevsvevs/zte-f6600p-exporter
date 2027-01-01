@@ -1,2 +1,2 @@
+# The desktop workbench uses tkinter/ttk from the standard Python installation.
 -r requirements.txt
-PyQt5>=5.15.10,<6

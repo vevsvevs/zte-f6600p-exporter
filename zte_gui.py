@@ -1,784 +1,489 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Task-oriented graphical front end. Network and file jobs run off the UI thread."""
+"""Lightweight source-first configuration workbench, built with Python's Tk.
+
+The desktop is a coordinator, not a second implementation of the protocol.
+Blocking network/file work runs outside Tk; credential prompts always use Tk's
+main thread. No job is abandoned while its protocol cleanup is still running.
+"""
 from __future__ import annotations
 
-import sys
+import argparse
+import queue
 import threading
-from dataclasses import dataclass
+import tkinter as tk
+from dataclasses import dataclass, field
 from pathlib import Path
+from tkinter import filedialog, font, messagebox, ttk
+from typing import Callable
 
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-    QProgressBar, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
-    QVBoxLayout, QWidget,
-)
-
-from zte_files import Result, read_input, serial_hint
-from zte_http import private_ipv4
-from zte_viewer import ExportBrowser
-from zte_workflows import (
-    CancelledError, export_router, native_identity_hint, open_backup, rebuild_backup,
-)
-
-ROUTER, FILES, WORKSPACE = range(3)
-STYLE = """
-QWidget { color: #20333b; font-size: 13px; }
-QWidget#window, QScrollArea, QWidget#page { background: #f4f7f8; }
-QFrame#rail { background: #17343e; }
-QLabel#brand { color: #ffffff; font-size: 22px; font-weight: bold; }
-QLabel#caption { color: #b7cfd2; font-size: 12px; }
-QLabel#heading { font-size: 27px; font-weight: bold; }
-QLabel#section { font-size: 15px; font-weight: bold; }
-QLabel#hint, QLabel#status { color: #4a636e; }
-QLabel#success { color: #086552; font-weight: bold; }
-QLabel#error { color: #ad3928; font-weight: bold; }
-QLabel#warning { color: #8a5316; font-weight: bold; }
-QLabel#field { font-weight: bold; }
-QFrame#card { background: white; border: 1px solid #d5e0e3; border-radius: 9px; }
-QFrame#footer { background: white; border-top: 1px solid #d5e0e3; }
-QLineEdit, QPushButton, QPlainTextEdit { background: white; border: 1px solid #bdcdd2;
-    border-radius: 6px; padding: 8px 11px; min-height: 19px; }
-QLineEdit:focus, QPushButton:focus, QPlainTextEdit:focus { border-color: #008477; }
-QLineEdit:disabled, QPushButton:disabled { color: #6f7e84; background: #e4ebed; }
-QPushButton { font-weight: bold; }
-QPushButton:hover { background: #e9f1f1; }
-QPushButton:pressed { background: #d3e6e5; }
-QPushButton#nav { background: transparent; color: #c8dce0; border: 1px solid transparent;
-    text-align: left; padding: 11px 12px; }
-QPushButton#nav:hover { background: #244750; }
-QPushButton#nav:checked { background: #29545d; color: #b2f3df; }
-QPushButton#nav:disabled { color: #91aab0; }
-QPushButton#nav:focus { border-color: #80c4bc; }
-QPushButton#primary { background: #006e64; color: white; padding: 10px 19px; border: none; }
-QPushButton#primary:hover { background: #04574f; }
-QPushButton#primary:disabled { background: #71928e; }
-QCheckBox, QRadioButton { spacing: 8px; padding: 2px 0; }
-QListWidget { background: white; border: 1px solid #d5e0e3; border-radius: 6px;
-    alternate-background-color: #f4f7f8; padding: 3px; }
-QListWidget::item { padding: 8px; border-radius: 3px; }
-QListWidget::item:selected { background: #d3ebe6; color: #174940; }
-QComboBox { background: white; border: 1px solid #bdcdd2; border-radius: 6px;
-    padding: 6px 9px; min-height: 19px; }
-QProgressBar { background: #dbe8e9; border: 0; }
-QProgressBar::chunk { background: #008979; }
-"""
-
-
-def app_icon() -> QIcon:
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor('#80e8ce'))
-    painter.drawRoundedRect(1, 1, 62, 62, 15, 15)
-    painter.setPen(QPen(QColor('#112e37'), 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    painter.drawRoundedRect(12, 31, 40, 15, 4, 4)
-    for x in (17, 47):
-        painter.drawLine(x, 30, x, 17)
-    for x in (21, 29):
-        painter.drawPoint(x, 39)
-    painter.end()
-    return QIcon(pixmap)
-
-
-def label(text='', name='') -> QLabel:
-    widget = QLabel(text)
-    widget.setTextFormat(Qt.PlainText)
-    widget.setObjectName(name)
-    widget.setWordWrap(True)
-    return widget
-
-
-def button(text, callback, name='') -> QPushButton:
-    widget = QPushButton(text)
-    widget.setObjectName(name)
-    widget.setCursor(Qt.PointingHandCursor)
-    widget.clicked.connect(lambda _checked=False: callback())
-    return widget
-
-
-def row(*widgets) -> QWidget:
-    container = QWidget()
-    layout = QHBoxLayout(container)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(10)
-    for widget in widgets:
-        layout.addWidget(widget, 1 if not isinstance(widget, QPushButton) else 0)
-    return container
-
-
-def field(title, text='', *, secret=False, browse=None, extra=()) -> tuple[QWidget, QLineEdit]:
-    entry = QLineEdit(text)
-    entry.setAccessibleName(title)
-    if secret:
-        entry.setEchoMode(QLineEdit.Password)
-    group = QWidget()
-    layout = QVBoxLayout(group)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(4)
-    caption = label(title, 'field')
-    caption.setBuddy(entry)
-    layout.addWidget(caption)
-    buttons = ([button('Browse…', browse)] if browse else []) + list(extra)
-    layout.addWidget(row(entry, *buttons) if buttons else entry)
-    group.caption = caption
-    return group, entry
-
-
-def card(title, *widgets) -> QFrame:
-    frame = QFrame()
-    frame.setObjectName('card')
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(16, 11, 16, 12)
-    layout.setSpacing(8)
-    layout.addWidget(label(title, 'section'))
-    for widget in widgets:
-        layout.addWidget(widget)
-    return frame
-
-
-def scrolled_page(title, hint) -> tuple[QScrollArea, QVBoxLayout]:
-    scroll = QScrollArea()
-    scroll.setFrameShape(QFrame.NoFrame)
-    scroll.setWidgetResizable(True)
-    page = QWidget()
-    page.setObjectName('page')
-    layout = QVBoxLayout(page)
-    layout.setContentsMargins(28, 18, 28, 18)
-    layout.setSpacing(10)
-    layout.addWidget(label(title, 'heading'))
-    layout.addWidget(label(hint, 'hint'))
-    scroll.setWidget(page)
-    return scroll, layout
+from zte_dialogs import router_dialog, unpack_dialog, rebuild_dialog, telnet_dialog
+from zte_files import CancelledError, Result, read_input
+from zte_viewer import WorkspaceView
+from zte_workflows import export_router, open_backup, rebuild_backup
 
 
 @dataclass(frozen=True)
 class FileInfo:
     path: Path
     kind: str
-    serial: str = ''
-    mac: str = ''
 
 
-def inspect_file(source: Path) -> FileInfo:
-    path, kind, data = read_input(source)
-    del data
-    serial, mac = '', ''
-    if kind == 'xml':
-        serial = serial_hint(path.parent)
-    elif kind == 'native':
-        serial, mac = native_identity_hint(path.parent)
-    return FileInfo(path, kind, serial, mac)
+def inspect_file(path: Path) -> FileInfo:
+    actual, kind, _ = read_input(path)
+    return FileInfo(actual, kind)
 
 
-class Worker(QThread):
-    """One job; a signal + event safely hand Telnet sign-in back to the UI thread."""
-    progress = pyqtSignal(str)
-    telnet_requested = pyqtSignal()
+@dataclass
+class _Prompt:
+    ready: threading.Event = field(default_factory=threading.Event)
+    answer: tuple[str, str] | None = None
 
-    def __init__(self, kind, operation):
-        super().__init__()
-        self.kind = kind
-        self.operation = operation
-        self.result = None
-        self.error = ''
-        self.was_cancelled = False
+
+@dataclass(frozen=True)
+class _Outcome:
+    value: object = None
+    message: str = ''
+    cancelled: bool = False
+
+
+class Worker:
+    """One operation and its UI event mailbox. No Tk calls in this class."""
+
+    def __init__(self, operation: Callable, *, secrets=()):
+        self.events = queue.Queue()
         self._stop = threading.Event()
-        self._answer = threading.Event()
-        self._credentials = None
-        self._answer_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._prompt: _Prompt | None = None
+        self._operation = operation
+        self._secrets = list(filter(None, secrets))
+        self.thread = threading.Thread(target=self._run, name='zte-job', daemon=False)
 
-    def run(self):
-        try:
-            self.result = self.operation(self)
-        except CancelledError as exc:
-            self.was_cancelled = True
-            self.error = str(exc) or 'Operation cancelled.'
-        except (OSError, ValueError) as exc:
-            self.error = str(exc) or type(exc).__name__
-        except Exception as exc:
-            self.error = f'Unexpected error ({type(exc).__name__}). Check the input and destination.'
-        finally:
-            self.operation = None
-            with self._answer_lock:
-                self._credentials = None
+    def start(self):
+        self.thread.start()
 
     def cancelled(self):
         return self._stop.is_set()
 
     def request_cancel(self):
-        with self._answer_lock:
-            self._stop.set()
-            self._answer.set()
+        self._stop.set()
+        with self._lock:
+            if self._prompt is not None:
+                self._prompt.answer = None
+                self._prompt.ready.set()
 
-    def answer_telnet(self, credentials):
-        with self._answer_lock:
-            self._credentials = None if self.cancelled() else credentials
-            self._answer.set()
+    def _redact(self, message, limit=2000):
+        text = str(message)
+        with self._lock:
+            for secret in self._secrets:
+                text = text.replace(secret, '[hidden]')
+        return text.strip()[:limit]
+
+    def progress(self, message):
+        self.events.put(('progress', self._redact(message)))
 
     def ask_telnet(self):
-        with self._answer_lock:
+        # The worker waits on an event rather than creating a GUI dialog.
+        with self._lock:
             if self.cancelled():
                 return None
-            self._credentials = None
-            self._answer.clear()
-        self.telnet_requested.emit()
-        self._answer.wait()
-        with self._answer_lock:
-            credentials, self._credentials = self._credentials, None
-        return None if self.cancelled() else credentials
+            prompt = self._prompt = _Prompt()
+            self.events.put(('telnet', prompt))
+        prompt.ready.wait()
+        with self._lock:
+            answer = None if self.cancelled() else prompt.answer
+            prompt.answer = None
+            self._prompt = None
+        return answer
+
+    def respond(self, prompt, answer):
+        with self._lock:
+            if prompt is self._prompt and not prompt.ready.is_set():
+                if answer and not self.cancelled():
+                    self._secrets.extend(filter(None, answer[1:]))
+                    prompt.answer = answer
+                prompt.ready.set()
+
+    def _run(self):
+        try:
+            value = self._operation(self)
+            if isinstance(value, Result):
+                value = Result(value.path, self._redact(value.warning, limit=6000))
+            outcome = _Outcome(value=value)
+        except CancelledError as exc:
+            outcome = _Outcome(message=self._redact(exc), cancelled=True)
+        except (ValueError, OSError) as exc:
+            # Workflow validation errors are user-facing, protocol failures are
+            # handled by the workflow itself. Mask all explicitly entered secrets.
+            outcome = _Outcome(message=self._redact(exc) or 'Operation failed.')
+        except Exception as exc:
+            # In particular, never dump arbitrary firmware/network response text.
+            outcome = _Outcome(message=f'Operation failed ({type(exc).__name__}).')
+        finally:
+            with self._lock:
+                self._secrets.clear()
+                self._operation = None
+        self.events.put(('done', outcome))
 
 
-class TelnetDialog(QDialog):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setWindowTitle('Existing Telnet session')
-        layout = QVBoxLayout(self)
-        layout.addWidget(label('Telnet is already available. Enter its existing credentials, '
-                               'or skip the Telnet part of this export.', 'hint'))
-        user, self.username = field('Telnet username')
-        password, self.password = field('Telnet password', secret=True)
-        layout.addWidget(user)
-        layout.addWidget(password)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText('Connect')
-        self.buttons.button(QDialogButtonBox.Cancel).setText('Skip Telnet')
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(False)
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        self.username.textChanged.connect(self.validate)
-        self.password.textChanged.connect(self.validate)
-        layout.addWidget(self.buttons)
-        self.setMinimumWidth(365)
-
-    def validate(self):
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(
-            bool(self.username.text().strip() and self.password.text()))
-
-    def take_credentials(self):
-        credentials = self.username.text().strip(), self.password.text()
-        self.username.clear()
-        self.password.clear()
-        return credentials
+# A restrained palette and spacing shared with the modal dialogs and viewer.
+BACKGROUND = '#f4f6f8'
+FOREGROUND = '#243345'
+MUTED = '#607183'
+ACCENT = '#236594'
 
 
-class Window(QWidget):
+def configure_style(root):
+    style = ttk.Style(root)
+    if 'clam' in style.theme_names():
+        style.theme_use('clam')
+    default_font = font.nametofont('TkDefaultFont', root=root)
+    default_font.configure(size=10)
+    if root.tk.call('tk', 'windowingsystem') == 'win32':
+        default_font.configure(family='Segoe UI')
+    title_font = font.Font(root=root, font=default_font, name='WorkbenchTitle')
+    title_font.configure(size=14, weight='bold')
+    root._title_font = title_font
+    style.configure('.', background=BACKGROUND, foreground=FOREGROUND,
+                    font=default_font)
+    style.configure('TFrame', background=BACKGROUND)
+    style.configure('TLabel', background=BACKGROUND, foreground=FOREGROUND)
+    style.configure('Title.TLabel', font=title_font)
+    style.configure('Muted.TLabel', foreground=MUTED)
+    style.configure('TButton', padding=(10, 5), borderwidth=1,
+                    background='#ffffff', relief='flat')
+    style.map('TButton', background=[('disabled', '#e9edf0'), ('pressed', '#dce7ee'),
+                                     ('active', '#e7eef4')],
+              foreground=[('disabled', '#8e9ba8')])
+    style.configure('Primary.TButton', background=ACCENT, foreground='white')
+    style.map('Primary.TButton', background=[('disabled', '#d3dde4'),
+                                              ('pressed', '#174c72'), ('active', '#1d567f')],
+              foreground=[('disabled', '#748b9c'), ('!disabled', 'white')])
+    style.configure('TEntry', fieldbackground='white', padding=4)
+    style.configure('TCheckbutton', padding=(0, 3))
+    style.configure('TRadiobutton', padding=(0, 3))
+    style.configure('Treeview', background='white', fieldbackground='white', rowheight=23)
+    style.configure('Treeview.Heading', background='#e8edf2', padding=(6, 4))
+    style.map('Treeview', background=[('selected', '#d5e5f1')],
+              foreground=[('selected', '#173b57')])
+    root.configure(background=BACKGROUND)
+
+
+class Window(tk.Tk):
+    """A single workspace; source choices and context actions open small dialogs."""
+
     def __init__(self):
         super().__init__()
+        self.title('ZTE F6600P · Configuration workspace')
+        self.geometry('790x548')
+        self.minsize(690, 470)
+        configure_style(self)
+        self.protocol('WM_DELETE_WINDOW', self.close)
         self.worker: Worker | None = None
-        self.telnet_dialog: TelnetDialog | None = None
-        self.file_info: FileInfo | None = None
+        self._job_kind = ''
+        self._outcome: _Outcome | None = None
+        self._close_after_job = False
+        self._poll_id = None
+        self.output_dir = Path.home()
         self.workspace_path: Path | None = None
-        self.folder: Path | None = None
-        self.page = -1
-        self.setWindowTitle('ZTE F6600P Configuration Exporter')
-        self.setObjectName('window')
-        self.setStyleSheet(STYLE)
-        self.setWindowIcon(app_icon())
-        self.setAcceptDrops(True)
-        self.setMinimumSize(720, 490)
-        screen = QApplication.primaryScreen()
-        size = screen.availableGeometry().size() if screen else None
-        if size and QApplication.platformName() != 'offscreen':
-            self.resize(min(1000, max(720, size.width() - 24)),
-                        min(790, max(490, size.height() - 48)))
+        self.status = tk.StringVar(value='Choose a router, backup file or existing export folder.')
+        self._activity = []
+        self._activity_open = False
+        self._build()
+        self.bind('<Control-n>', lambda _: self.connect_router())
+        self.bind('<Control-o>', lambda _: self.open_file())
+        self.bind('<Control-Shift-O>', lambda _: self.open_folder())
+        self.bind('<Control-q>', lambda _: self.close())
+
+    def _build(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+        toolbar = ttk.Frame(self, padding=(12, 10, 12, 8))
+        toolbar.grid(row=0, column=0, sticky='ew')
+        self.connect_button = ttk.Button(toolbar, text='Connect to router…',
+                                         style='Primary.TButton', command=self.connect_router)
+        self.file_button = ttk.Button(toolbar, text='Open file…', command=self.open_file)
+        self.folder_button = ttk.Button(toolbar, text='Open folder…', command=self.open_folder)
+        self.source_buttons = (self.connect_button, self.file_button, self.folder_button)
+        for column, button in enumerate(self.source_buttons):
+            button.grid(row=0, column=column, padx=(0, 7))
+        ttk.Separator(self).grid(row=1, column=0, sticky='ew')
+        self.workspace = WorkspaceView(self, self.rebuild_from_workspace, self.set_status)
+        self.workspace.grid(row=2, column=0, sticky='nsew', padx=12, pady=(10, 8))
+        ttk.Separator(self).grid(row=3, column=0, sticky='ew')
+        bottom = self.bottom = ttk.Frame(self, padding=(12, 7, 12, 8))
+        bottom.grid(row=4, column=0, sticky='ew')
+        bottom.columnconfigure(0, weight=1)
+        self.status_label = ttk.Label(bottom, textvariable=self.status, style='Muted.TLabel',
+                                      wraplength=480, justify='left')
+        self.status_label.grid(row=0, column=0, sticky='w', padx=(0, 8))
+        bottom.bind('<Configure>', self._wrap_status)
+        self.spinner = ttk.Progressbar(bottom, mode='indeterminate', length=78)
+        self.spinner.grid(row=0, column=1, padx=(0, 6))
+        self.spinner.grid_remove()
+        self.cancel_button = ttk.Button(bottom, text='Cancel export', command=self.cancel_job)
+        self.cancel_button.grid(row=0, column=2, padx=(0, 6))
+        self.cancel_button.grid_remove()
+        self.activity_button = ttk.Button(bottom, text='Activity ▾', command=self.toggle_activity)
+        self.activity_button.grid(row=0, column=3, sticky='e')
+        self.activity_frame = ttk.Frame(self, padding=(12, 0, 12, 10))
+        self.activity_frame.grid(row=5, column=0, sticky='ew')
+        self.activity_frame.columnconfigure(0, weight=1)
+        self.activity_text = tk.Text(self.activity_frame, height=5, wrap='word',
+                                     font='TkDefaultFont', relief='flat', borderwidth=0,
+                                     background='#ffffff', foreground=FOREGROUND,
+                                     padx=8, pady=5, state='disabled')
+        scroll = ttk.Scrollbar(self.activity_frame, command=self.activity_text.yview)
+        self.activity_text.configure(yscrollcommand=scroll.set)
+        self.activity_text.grid(row=0, column=0, sticky='ew')
+        scroll.grid(row=0, column=1, sticky='ns')
+        self.activity_frame.grid_remove()
+
+    def _wrap_status(self, event=None):
+        reserve = self.activity_button.winfo_reqwidth() + 24
+        if self.worker is not None:
+            reserve += self.spinner.winfo_reqwidth() + 8
+            if self._job_kind == 'export':
+                reserve += self.cancel_button.winfo_reqwidth() + 8
+        width = event.width if event else self.bottom.winfo_width()
+        self.status_label.configure(wraplength=max(140, width - reserve))
+
+    def set_status(self, message):
+        self.status.set(message)
+
+    def _record(self, message):
+        self.set_status(message)
+        self._activity.append(message)
+        self._activity = self._activity[-100:]
+        if self._activity_open:
+            self._paint_activity()
+
+    def _paint_activity(self):
+        self.activity_text.configure(state='normal')
+        self.activity_text.delete('1.0', 'end')
+        self.activity_text.insert('1.0', '\n'.join(self._activity))
+        self.activity_text.configure(state='disabled')
+        self.activity_text.see('end')
+
+    def toggle_activity(self):
+        self._activity_open = not self._activity_open
+        self.activity_button.configure(text='Activity ▴' if self._activity_open else 'Activity ▾')
+        if self._activity_open:
+            self._paint_activity()
+            self.activity_frame.grid()
         else:
-            self.resize(1000, 790)
+            self.activity_frame.grid_remove()
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        self.rail = QFrame()
-        self.rail.setObjectName('rail')
-        self.rail.setFixedWidth(205)
-        outer.addWidget(self.rail)
-        nav = QVBoxLayout(self.rail)
-        nav.setContentsMargins(17, 25, 17, 22)
-        nav.setSpacing(8)
-        logo = QLabel()
-        logo.setPixmap(self.windowIcon().pixmap(38, 38))
-        nav.addWidget(logo)
-        nav.addWidget(label('F6600P', 'brand'))
-        nav.addWidget(label('Configuration Exporter', 'caption'))
-        nav.addSpacing(22)
-        self.tabs = QButtonGroup(self)
-        for page, title in ((ROUTER, 'Router export'), (FILES, 'Local files'), (WORKSPACE, 'Workspace')):
-            tab = button(title, lambda p=page: self.select(p), 'nav')
-            tab.setCheckable(True)
-            self.tabs.addButton(tab, page)
-            nav.addWidget(tab)
-        nav.addStretch()
-        nav.addWidget(label('ZTE ZXHN F6600P\nVodafone Spain · V14', 'caption'))
-
-        main = QVBoxLayout()
-        main.setContentsMargins(0, 0, 0, 0)
-        main.setSpacing(0)
-        outer.addLayout(main, 1)
-        self.pages = QStackedWidget()
-        main.addWidget(self.pages, 1)
-        self._make_router_page()
-        self._make_file_page()
-        self._make_workspace_page()
-
-        footer = QFrame()
-        footer.setObjectName('footer')
-        controls = QVBoxLayout(footer)
-        controls.setContentsMargins(20, 10, 20, 14)
-        controls.setSpacing(7)
-        main.addWidget(footer)
-        self.progress = QProgressBar()
-        self.progress.setFixedHeight(4)
-        self.progress.setTextVisible(False)
-        controls.addWidget(self.progress)
-        self.progress.hide()
-        self.status = label('', 'status')
-        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        controls.addWidget(self.status)
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setAccessibleName('Operation activity')
-        self.log.setMaximumHeight(116)
-        self.log.document().setMaximumBlockCount(100)
-        controls.addWidget(self.log)
-        self.log.hide()
-        bottom = QHBoxLayout()
-        self.activity_btn = button('Show activity', self.toggle_activity)
-        self.cancel = button('Cancel', self.cancel_job)
-        self.action = button('', self.start, 'primary')
-        self.action.setMinimumWidth(185)
-        bottom.addWidget(self.activity_btn)
-        bottom.addStretch(1)
-        bottom.addWidget(self.cancel)
-        bottom.addWidget(self.action)
-        controls.addLayout(bottom)
-        self.cancel.hide()
-        self.select(ROUTER)
-
-    def _make_router_page(self):
-        page, layout = scrolled_page('Export from the router',
-            'Connect to the local network and choose how much of the configuration to export.')
-        self.pages.addWidget(page)
-        self.full = QRadioButton('Complete device export — administrator WEB and Telnet')
-        self.account = QRadioButton('WEB configuration — supplied account only')
-        self.full.setChecked(True)
-        self.account.setAccessibleName('WEB-only export')
-        self.full.setAccessibleName('Complete device export')
-        scope = QWidget()
-        scope_layout = QVBoxLayout(scope)
-        scope_layout.setContentsMargins(0, 0, 0, 0)
-        scope_layout.addWidget(self.full)
-        scope_layout.addWidget(self.account)
-        self.scope_hint = label('', 'hint')
-        self.scope_hint.setMinimumHeight(48)
-        scope_layout.addWidget(self.scope_hint)
-        layout.addWidget(card('Export scope', scope))
-        ip_group, self.ip = field('Router IPv4 address', '192.168.1.1')
-        user_group, self.user = field('WEB username', 'user')
-        self.router_password_group, self.router_password = field('WEB password', secret=True)
-        self.authorized = QCheckBox('I own this router or have permission to administer it')
-        self.ip.textChanged.connect(lambda _: self.authorized.setChecked(False))
-        layout.addWidget(card('Connection', row(ip_group, user_group), self.router_password_group,
-                              self.authorized))
-        self.router_dest_group, self.router_dest = field('Save in', str(Path.home()),
-                                                         browse=lambda: self.choose_dest(self.router_dest))
-        self.router_report = QCheckBox('Also save a plain-text credentials report')
-        self.router_report.setToolTip('Optional output file; not needed to perform a complete export.')
-        self.keep_telnet = QCheckBox('Leave Telnet enabled after the export')
-        self.keep_hint = label('Default: request Telnet closure after collection; the request does not verify that the port is closed.', 'hint')
-        self.keep_hint.setMinimumHeight(32)
-        layout.addWidget(card('Output', self.router_dest_group, self.router_report, self.keep_telnet,
-                              self.keep_hint))
-        layout.addStretch()
-        self._report_preferences = {True: True, False: False}
-        self._router_scope = None
-        self.full.toggled.connect(self.update_scope)
-        self.update_scope(True)
-
-    def _make_file_page(self):
-        page, layout = scrolled_page('Work with local files',
-            'Open an encrypted backup or rebuild a WEB backup from an edited XML file. No router connection is used.')
-        self.pages.addWidget(page)
-        source_group, self.source = field('Input file', browse=self.choose_input,
-            extra=[button('Inspect', self.inspect_source)])
-        self.source.setPlaceholderText('Select a backup, database or XML file…')
-        self.source.returnPressed.connect(self.inspect_source)
-        self.source.textChanged.connect(self.source_changed)
-        self.file_description = label('The input format is detected from the file contents.', 'hint')
-        layout.addWidget(card('Input', source_group, self.file_description))
-        self.file_password_group, self.file_password = field('Backup password', secret=True)
-        self.confirm_group, self.confirm = field('Repeat backup password', secret=True)
-        self.serial_group, self.serial = field('GPON serial')
-        self.serial.setPlaceholderText('ZTEG12345678')
-        self.mac_group, self.mac = field('MAC1 (router MAC)')
-        self.mac.setPlaceholderText('00:11:22:33:44:55')
-        self.password_row = row(self.file_password_group, self.confirm_group)
-        self.identity_row = row(self.serial_group, self.mac_group)
-        self.local_form = card('Required information', self.password_row, self.identity_row)
-        layout.addWidget(self.local_form)
-        self.file_dest_group, self.file_dest = field('Save in', str(Path.home()),
-            browse=lambda: self.choose_dest(self.file_dest))
-        self.file_report = QCheckBox('Also save a plain-text credentials report')
-        self.output_hint = label('', 'hint')
-        self.local_output = card('Output', self.file_dest_group, self.file_report, self.output_hint)
-        layout.addWidget(self.local_output)
-        layout.addStretch()
-        self._export_dest = str(Path.home())
-        self.source_changed()
-
-    def _make_workspace_page(self):
-        page = QWidget()
-        page.setObjectName('page')
-        self.pages.addWidget(page)
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(26, 22, 26, 18)
-        layout.setSpacing(11)
-        heading = QHBoxLayout()
-        heading.addWidget(label('Workspace', 'heading'))
-        heading.addStretch()
-        heading.addWidget(button('Open export folder…', self.choose_workspace))
-        layout.addLayout(heading)
-        self.viewer = ExportBrowser(page)
-        self.viewer.rebuild_requested.connect(self.rebuild_from_workspace)
-        layout.addWidget(self.viewer, 1)
-
-    def message(self, text, style='status'):
-        self.status.setObjectName(style)
-        self.status.style().unpolish(self.status)
-        self.status.style().polish(self.status)
-        self.status.setText(text)
-
-    def update_scope(self, full):
-        if self._router_scope is not None:
-            self._report_preferences[self._router_scope] = self.router_report.isChecked()
-        self._router_scope = full
-        self.router_report.setChecked(self._report_preferences[full])
-        self.router_password.clear()
-        self.authorized.setVisible(full)
-        self.authorized.setChecked(False)
-        self.keep_telnet.setVisible(full)
-        self.keep_telnet.setChecked(False)
-        self.keep_hint.setVisible(full)
-        self.scope_hint.setText('Use the WEB login printed on the router label or administrator credentials. '
-                                'If needed, the app obtains the administrator account from this router’s '
-                                'backup and signs in to the same router before collecting WEB and Telnet settings.'
-            if full else 'Exports WEB settings available to the supplied account only, with no additional sign-in or Telnet.')
-
-    def select(self, page):
-        if self.worker or page == self.page:
+    def connect_router(self):
+        if self.worker is not None:
             return
-        if self.page == WORKSPACE:
-            self.viewer.clear_preview()
-        self.router_password.clear()
-        self.file_password.clear()
-        self.confirm.clear()
-        self.page = page
-        self.tabs.button(page).setChecked(True)
-        self.pages.setCurrentIndex(page)
-        self.tabs.button(page).setFocus(Qt.OtherFocusReason)
-        self.refresh_action()
-        messages = {ROUTER: 'Credentials are not written to the activity log.',
-                    FILES: 'Choose a local file to see the available operation.',
-                    WORKSPACE: 'Open a previous export or run an export to inspect its files.'}
-        self.message(messages[page])
-
-    def refresh_action(self):
-        if not hasattr(self, 'action'):
+        request = router_dialog(self, self.output_dir)
+        if request is None:
             return
-        self.action.setVisible(self.page != WORKSPACE)
-        if self.page == ROUTER:
-            self.action.setText('Export configuration')
-        elif self.page == FILES:
-            kind = self.file_info.kind if self.file_info else ''
-            self.action.setText({'xml': 'Create WEB backup', 'web': 'Decrypt backup',
-                                 'native': 'Decrypt database'}.get(kind, 'Inspect file'))
+        self.output_dir = request.output_dir
+        self._start('export', 'Starting router export…', lambda job: export_router(
+            request.host, request.username, request.password, request.output_dir,
+            full=request.full, report=request.report, keep_telnet=request.keep_telnet,
+            ask_telnet=job.ask_telnet, progress=job.progress, cancelled=job.cancelled),
+            secrets=(request.password,))
 
-    def choose_dest(self, entry):
-        name = QFileDialog.getExistingDirectory(self, 'Choose output folder', entry.text())
-        if name:
-            entry.setText(name)
-
-    def choose_input(self):
-        filename, _ = QFileDialog.getOpenFileName(self, 'Select configuration file',
-            self.source.text(), 'Configuration files (*.cfg *.bin *.xml);;All files (*)')
-        if filename:
-            self.set_source(Path(filename))
-
-    def choose_workspace(self):
-        name = QFileDialog.getExistingDirectory(self, 'Open export folder',
-            str(self.workspace_path or Path.home()))
-        if name:
-            self.open_workspace(Path(name))
-
-    def open_workspace(self, path):
-        self.workspace_path = path
-        self.folder = path if path.is_dir() else path.parent
-        self.select(WORKSPACE)
-        self.viewer.set_path(path)
-        self.message(f'Workspace: {self.folder}')
-
-    def rebuild_from_workspace(self, path):
-        self.set_source(Path(path))
-
-    def source_changed(self, *_):
-        if self.file_info and self.file_info.kind != 'xml':
-            self._export_dest = self.file_dest.text()
-        self.file_info = None
-        self.file_password.clear()
-        self.confirm.clear()
-        self.serial.clear()
-        self.mac.clear()
-        self.local_form.hide()
-        self.local_output.hide()
-        self.file_report.setChecked(False)
-        self.file_description.setText('The input format is detected from the file contents.')
-        self.refresh_action()
-
-    def set_source(self, path: Path):
-        if self.worker:
+    def open_file(self):
+        if self.worker is not None:
             return
-        self.select(FILES)
-        self.source.setText(str(path))
-        self.inspect_source()
+        chosen = filedialog.askopenfilename(parent=self, title='Open a configuration',
+            initialdir=str(self._initial_dir()), filetypes=[('Configurations', '*.cfg *.bin *.xml'),
+                                                     ('All files', '*')])
+        if chosen:
+            self.open_source(Path(chosen))
 
-    def inspect_source(self):
-        if self.worker:
+    def open_folder(self):
+        if self.worker is not None:
             return
-        if not self.source.text().strip():
-            self.message('Select an input file.', 'error')
+        chosen = filedialog.askdirectory(parent=self, title='Open an export folder',
+                                         initialdir=str(self._initial_dir()), mustexist=True)
+        if chosen:
+            self.open_workspace(Path(chosen))
+
+    def _initial_dir(self):
+        if self.workspace_path:
+            return self.workspace_path if self.workspace_path.is_dir() else self.workspace_path.parent
+        return self.output_dir
+
+    def open_source(self, path):
+        if self.worker is not None:
             return
-        path = Path(self.source.text().strip()).expanduser()
-        self.source_changed()
-        self.run_job('inspect', lambda _worker: inspect_file(path), 'Recognizing the input format…')
-
-    def show_file_info(self, info):
-        self.file_info = info
-        kind = info.kind
-        self.file_description.setText({
-            'web': 'Detected WEB backup. Enter its backup password.',
-            'native': 'Detected native Type 6 database. Enter the router identity used to encrypt it.',
-            'xml': 'Detected XML configuration. Create a password-protected WEB backup for manual restoration.',
-        }[kind])
-        self.file_password_group.setVisible(kind != 'native')
-        self.password_row.setVisible(kind != 'native')
-        self.identity_row.setVisible(kind in ('xml', 'native'))
-        self.file_password_group.caption.setText('New WEB restore password' if kind == 'xml' else 'Backup password')
-        self.file_password.setAccessibleName(self.file_password_group.caption.text())
-        self.confirm_group.setVisible(kind == 'xml')
-        self.serial_group.setVisible(kind in ('xml', 'native'))
-        self.mac_group.setVisible(kind == 'native')
-        self.file_report.setVisible(kind == 'web')
-        self.serial.setText(info.serial)
-        self.mac.setText(info.mac)
-        self.file_dest.setText(str(info.path.parent) if kind == 'xml' else self._export_dest)
-        self.output_hint.setText('The backup is saved alongside the XML by default. Existing files are never overwritten. '
-                                 'Keep a known-good backup before restoring via the router WEB interface.' if kind == 'xml'
-                                 else 'A new export folder is created. The extracted files may contain secrets.')
-        self.local_form.show()
-        self.local_output.show()
-        self.refresh_action()
-        self.message('Input recognized. Fill in the required information.')
-
-    def dragEnterEvent(self, event):
-        if not self.worker and event.mimeData().hasUrls():
-            urls = event.mimeData().urls()
-            if len(urls) == 1 and urls[0].isLocalFile():
-                event.acceptProposedAction()
-
-    def dropEvent(self, event):
-        urls = event.mimeData().urls()
-        if self.worker or len(urls) != 1 or not urls[0].isLocalFile():
-            return
-        path = Path(urls[0].toLocalFile())
+        path = Path(path).expanduser().absolute()
         if path.is_dir():
             self.open_workspace(path)
         else:
-            self.set_source(path)
-        event.acceptProposedAction()
+            self._start('inspect', 'Recognizing the configuration…', lambda _: inspect_file(path))
 
-    @staticmethod
-    def destination(entry):
-        if not entry.text().strip():
-            raise ValueError('Choose an output folder.')
-        path = Path(entry.text().strip()).expanduser()
-        if not path.is_dir():
-            raise ValueError('Choose an existing output folder.')
-        return path
-
-    def router_operation(self):
-        address = private_ipv4(self.ip.text().strip())
-        user = self.user.text().strip()
-        password = self.router_password.text()
-        dest = self.destination(self.router_dest)
-        full = self.full.isChecked()
-        report = self.router_report.isChecked()
-        keep = self.keep_telnet.isChecked() if full else False
-        if not user or not password:
-            raise ValueError('Enter your WEB username and password.')
-        if full and not self.authorized.isChecked():
-            raise ValueError('Confirm that you own or may administer this router.')
-        def run(worker):
-            return export_router(address, user, password, dest, full=full, report=report,
-                                 keep_telnet=keep, ask_telnet=worker.ask_telnet,
-                                 progress=worker.progress.emit, cancelled=worker.cancelled)
-        return run
-
-    def local_operation(self):
-        if not self.file_info:
-            raise ValueError('Inspect an input file first.')
-        source, kind = self.file_info.path, self.file_info.kind
-        destination = self.destination(self.file_dest)
-        password, serial, mac = self.file_password.text(), self.serial.text().strip(), self.mac.text().strip()
-        report = self.file_report.isChecked()
-        if kind != 'native' and not password:
-            raise ValueError('Enter a backup password.')
-        if kind == 'xml':
-            if self.confirm.text() != password:
-                raise ValueError('The passwords do not match.')
-            if not serial:
-                raise ValueError('Enter the router GPON serial.')
-            return lambda worker: rebuild_backup(source, password, serial, destination,
-                                                 progress=worker.progress.emit)
-        if kind == 'native' and (not serial or not mac):
-            raise ValueError('Enter the GPON serial and MAC1.')
-        self._export_dest = self.file_dest.text()
-        return lambda worker: open_backup(source, password, destination, serial=serial, mac=mac,
-                                          report=report if kind == 'web' else False,
-                                          progress=worker.progress.emit)
-
-    def start(self):
-        if self.worker or self.page == WORKSPACE:
-            return
-        if self.page == FILES and not self.file_info:
-            self.inspect_source()
-            return
+    def open_workspace(self, path, *, kind=None):
+        path = Path(path).absolute()
         try:
-            if self.page == ROUTER:
-                kind, operation = 'router', self.router_operation()
-            else:
-                kind, operation = self.file_info.kind, self.local_operation()
-        except (ValueError, OSError) as exc:
-            self.message(str(exc), 'error')
-            return
-        self.router_password.clear()
-        self.file_password.clear()
-        self.confirm.clear()
-        self.run_job(kind, operation, 'Starting operation…')
+            self.workspace.set_path(path, kind=kind)
+        except (OSError, ValueError):
+            self._record('Could not open the selected location.')
+            return False
+        if self.workspace.folder is None:
+            self.workspace_path = None
+            self._record('Could not open the selected location.')
+            return False
+        self.workspace_path = path
+        self.set_status('Workspace ready.')
+        return True
 
-    def run_job(self, kind, operation, initial):
-        self.rail.setEnabled(False)
-        self.pages.setEnabled(False)
-        self.action.setEnabled(False)
-        self.cancel.setVisible(kind == 'router')
-        self.cancel.setEnabled(True)
-        self.progress.setRange(0, 0)
-        self.progress.show()
-        self.log.clear()
-        self.add_activity(initial)
-        self.worker = Worker(kind, operation)
-        self.worker.progress.connect(self.add_activity)
-        self.worker.telnet_requested.connect(self.ask_telnet)
-        self.worker.finished.connect(self.finished)
+    def rebuild_from_workspace(self, path):
+        if self.worker is not None:
+            return
+        request = rebuild_dialog(self, Path(path))
+        if request is None:
+            return
+        self._start('rebuild', 'Building the WEB backup…', lambda job: rebuild_backup(
+            request.source, request.password, request.serial, request.output_dir,
+            progress=job.progress), secrets=(request.password,))
+
+    def _unpack(self, info):
+        request = unpack_dialog(self, info.path, info.kind, info.path.parent)
+        if request is None:
+            self._record('Open cancelled.')
+            return
+        self.output_dir = request.output_dir
+        self._start('unpack', 'Opening the encrypted configuration…', lambda job: open_backup(
+            request.source, request.password, request.output_dir, serial=request.serial,
+            mac=request.mac1, report=request.report, progress=job.progress),
+            secrets=(request.password,))
+
+    def _start(self, kind, message, operation, *, secrets=()):
+        if self.worker is not None:
+            return
+        self._job_kind = kind
+        self._outcome = None
+        self.worker = Worker(operation, secrets=secrets)
+        self._set_busy(True)
+        self._record(message)
         self.worker.start()
+        self._schedule_poll()
 
-    def add_activity(self, text):
-        self.log.appendPlainText(text)
-        if self.worker and self.worker.cancelled():
-            self.message('Stopping safely. Please wait for cleanup…', 'warning')
+    def _set_busy(self, busy):
+        for button in self.source_buttons:
+            button.state(['disabled'] if busy else ['!disabled'])
+        self.workspace.set_busy(busy)
+        if busy:
+            self.spinner.grid()
+            self.spinner.start(18)
+            if self._job_kind == 'export':
+                self.cancel_button.state(['!disabled'])
+                self.cancel_button.grid()
         else:
-            self.message(text)
+            self.spinner.stop()
+            self.spinner.grid_remove()
+            self.cancel_button.grid_remove()
+        self._wrap_status()
 
-    def toggle_activity(self):
-        visible = self.log.isHidden()
-        self.log.setVisible(visible)
-        self.activity_btn.setText('Hide activity' if visible else 'Show activity')
+    def _schedule_poll(self):
+        self._poll_id = self.after(40, self._poll)
 
-    def ask_telnet(self):
+    def _poll(self):
+        self._poll_id = None
         worker = self.worker
-        if worker is None or worker.cancelled():
-            if worker:
-                worker.answer_telnet(None)
+        if worker is None:
             return
-        dialog = TelnetDialog(self)
-        self.telnet_dialog = dialog
+        while True:
+            try:
+                event, value = worker.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == 'progress':
+                self._record(value)
+            elif event == 'telnet':
+                answer = None
+                try:
+                    if not worker.cancelled():
+                        answer = telnet_dialog(self)
+                except tk.TclError:
+                    self._record('Could not open the Telnet prompt; continuing without Telnet.')
+                finally:
+                    worker.respond(value, answer)
+            elif event == 'done':
+                self._outcome = value
+        if self._outcome is None or worker.thread.is_alive():
+            self._schedule_poll()
+            return
+        # A delivered outcome alone is not proof the thread has returned.
+        worker.thread.join()
+        outcome, kind = self._outcome, self._job_kind
+        self.worker = None
+        self._outcome = None
+        self._job_kind = ''
+        self._set_busy(False)
+        if self._close_after_job:
+            self.destroy()
+            return
+        self._finish(kind, outcome)
 
-        def answered(code):
-            credentials = dialog.take_credentials()
-            worker.answer_telnet(credentials if code == QDialog.Accepted else None)
-            self.telnet_dialog = None
-            dialog.deleteLater()
-
-        dialog.finished.connect(answered)
-        dialog.open()
+    def _finish(self, kind, outcome):
+        if outcome.message:
+            self._record(outcome.message)
+            if not outcome.cancelled:
+                messagebox.showwarning('Operation not completed', outcome.message, parent=self)
+            return
+        value = outcome.value
+        if kind == 'inspect':
+            if value.kind == 'xml':
+                self.open_workspace(value.path, kind=value.kind)
+            else:
+                self._unpack(value)
+            return
+        if not isinstance(value, Result):
+            self._record('Operation did not return a workspace.')
+            return
+        if not self.open_workspace(value.path):
+            self._record('Output saved, but the workspace could not be opened.')
+        elif value.warning:
+            # The output is useful on its own even if a later phase was stopped.
+            self._record('Output saved with notes.')
+            self._activity.append(value.warning)
+            if not self._activity_open:
+                self.toggle_activity()
+            else:
+                self._paint_activity()
+        else:
+            self._record('Backup built.' if kind == 'rebuild' else 'Configuration saved.')
 
     def cancel_job(self):
-        if not self.worker or self.worker.kind != 'router':
-            return
-        self.worker.request_cancel()
-        self.cancel.setEnabled(False)
-        self.message('Stopping safely. Please wait for router cleanup…', 'warning')
-        if self.telnet_dialog:
-            self.telnet_dialog.reject()
+        if self.worker is not None and self._job_kind == 'export':
+            self.worker.request_cancel()
+            self.cancel_button.state(['disabled'])
+            self._record('Stopping export; waiting for the router session to close…')
 
-    def finished(self):
-        worker, self.worker = self.worker, None
-        # All callbacks and signals for this job have completed before it is deleted.
-        worker.deleteLater()
-        self.rail.setEnabled(True)
-        self.pages.setEnabled(True)
-        self.action.setEnabled(True)
-        self.progress.hide()
-        self.cancel.hide()
-        if worker.was_cancelled:
-            status = worker.error or 'Operation cancelled.'
-            self.message(status, 'warning')
-            self.log.appendPlainText(status)
-            return
-        if worker.error:
-            self.message(worker.error, 'error')
-            self.log.appendPlainText(worker.error)
-            return
-        result = worker.result
-        if worker.kind == 'inspect':
-            self.show_file_info(result)
-            return
-        self.open_workspace(result.path)
-        status = f'Saved: {result.path}'
-        if result.warning:
-            status = f'{result.warning}\n{status}'
-        self.message(status, 'warning' if result.warning else 'success')
-        self.log.appendPlainText(status)
-
-    def closeEvent(self, event):
-        if self.worker:
-            event.ignore()
-            if self.worker.kind == 'router':
-                self.cancel_job()
-            else:
-                self.message('Please wait for the local operation to finish.', 'warning')
-            return
-        self.viewer.clear_preview()
-        self.router_password.clear()
-        self.file_password.clear()
-        self.confirm.clear()
-        event.accept()
+    def close(self):
+        if self.worker is None:
+            self.destroy()
+        elif not self._close_after_job:
+            text = ('Stop the export and close after the router session has been released? '
+                    'Already saved files will be kept.' if self._job_kind == 'export' else
+                    'Close after the current file operation finishes?')
+            if messagebox.askyesno('Close workspace?', text, parent=self):
+                self._close_after_job = True
+                if self._job_kind == 'export':
+                    self.cancel_job()
+                else:
+                    self._record('Waiting for the file operation to finish…')
 
 
-def main():
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    app = QApplication(sys.argv)
-    app.setStyle('Fusion')
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='ZTE F6600P configuration workspace')
+    parser.add_argument('source', nargs='?', help='optional configuration file or export folder')
+    parser.add_argument('--smoke-test', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
     window = Window()
-    window.show()
-    if '--smoke-test' in sys.argv:
-        QTimer.singleShot(0, window.close)
-    return app.exec_()
+    if args.smoke_test:
+        window.after(100, window.close)
+    elif args.source:
+        window.after_idle(lambda: window.open_source(Path(args.source)))
+    window.mainloop()
+    return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    raise SystemExit(main())

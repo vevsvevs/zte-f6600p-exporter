@@ -1,4 +1,4 @@
-name: Test and build the desktop app
+name: Test and build the lightweight desktop app
 
 on:
   push:
@@ -33,10 +33,36 @@ jobs:
       - name: Install the Windows build tool
         if: runner.os == 'Windows'
         run: python -m pip install "pyinstaller>=6,<7"
-      - name: Run offline tests (including the Qt interface)
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: python -m unittest discover -v
+      - name: Prepare the Linux virtual display
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb xauth
+          fi
+      - name: Run offline tests (Linux, including desktop)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a python -c "import tkinter as tk; w = tk.Tk(); w.destroy()"
+          xvfb-run -a python -m unittest discover -v
+      - name: Capture the workbench with synthetic data (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install Pillow
+          xvfb-run -a -s '-screen 0 1280x900x24' python scripts/capture_workbench.py preview --log-preview
+      - name: Save window previews
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbench-preview-linux
+          path: preview/*.png
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run offline tests (Windows, including desktop)
+        if: runner.os == 'Windows'
+        run: |
+          python -c "import tkinter as tk; w = tk.Tk(); w.destroy()"
+          python -m unittest discover -v
       - name: Build the desktop application
         if: runner.os == 'Windows'
         run: python -m PyInstaller --onefile --windowed --clean --noconfirm --name ZTE-F6600P-GUI zte_gui.py
@@ -50,7 +76,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: zte-f6600p-gui-windows-x64
+          name: zte-f6600p-workbench-windows-x64
           path: dist/ZTE-F6600P-GUI.exe
           if-no-files-found: error
           retention-days: 7
