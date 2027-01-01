@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Authenticated WEB export with the account supplied by the device owner."""
+"""Authenticated WEB export for the explicitly selected router."""
 from __future__ import annotations
 
 import base64
@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,6 +24,8 @@ from urllib3.filepost import encode_multipart_formdata
 from zte_backup import MAGIC, MAX_BACKUP_SIZE, decrypt_backup, parse_xml
 from zte_files import CancelledError, Result, ensure_active, save_web
 from zte_http import RouterSession, private_ipv4
+from zte_report import records
+from zte_f6600p_export import find_admin_password
 
 TIMEOUT = (5, 25)
 
@@ -219,19 +222,28 @@ def _read_status(router: Router) -> dict[str, str]:
     return result
 
 
-def export_web(address: str, username: str, password: str, parent: Path,
-               report: bool = False, *, require_admin: bool = False,
-               progress=lambda _: None, cancelled=lambda: False) -> Result:
-    """Download only the current account's backup. Never reuse secrets from the XML."""
-    if not username.strip() or not password:
-        raise ValueError('Enter your WEB username and password')
-    if not parent.is_dir():
-        raise ValueError('Choose an existing output folder')
+
+_LOGOUT_WARNING = 'WEB logout was not acknowledged. Check open sessions.'
+
+
+@dataclass(frozen=True, repr=False)
+class _WebDownload:
+    """Validated backup and session context, kept in memory until saved."""
+
+    role: str | None
+    xml: bytes
+    blob: bytes
+    status: dict[str, str]
+    logged_out: bool
+
+
+def _download_web(address: str, username: str, password: str, report: bool,
+                  *, require_admin: bool = False, progress, cancelled) -> _WebDownload:
+    """Use exactly one WEB session and always release it before returning."""
     ensure_active(cancelled)
     progress('Connecting to the WEB interface…')
     session = Router(address)
     logged_out = True
-    warning = 'WEB logout was not acknowledged. Check open sessions.'
     try:
         try:
             role = session.login(username.strip(), password)
@@ -248,17 +260,123 @@ def export_web(address: str, username: str, password: str, parent: Path,
         ensure_active(cancelled)
         progress('Decrypting and validating the WEB configuration…')
         xml = decrypt_backup(blob, temporary)
-        ensure_active(cancelled)
-        progress('Saving WEB files…')
-        result = save_web(parent, xml, blob, report, status)
     except CancelledError as exc:
         if not logged_out:
-            raise CancelledError(f'{exc} {warning}') from exc
+            raise CancelledError(f'{exc} {_LOGOUT_WARNING}') from exc
         raise
     except (ValueError, OSError) as exc:
         if not logged_out:
-            raise ValueError(f'{exc} {warning}') from exc
+            raise ValueError(f'{exc} {_LOGOUT_WARNING}') from exc
         raise
-    if not logged_out:
-        result = Result(result.path, ' '.join(filter(None, (result.warning, warning))))
-    return result
+    return _WebDownload(role, xml, blob, status, logged_out)
+
+
+def _save_download(parent: Path, download: _WebDownload, report: bool, *,
+                   progress, status: dict[str, str] | None = None,
+                   warning: str = '') -> Result:
+    progress('Saving WEB files…')
+    try:
+        result = save_web(parent, download.xml, download.blob, report,
+                          download.status if status is None else status)
+    except (ValueError, OSError) as exc:
+        if not download.logged_out:
+            raise ValueError(f'{exc} {_LOGOUT_WARNING}') from exc
+        raise
+    return Result(result.path, ' '.join(filter(None, (
+        result.warning, warning, '' if download.logged_out else _LOGOUT_WARNING,
+    ))))
+
+
+def _validate_export(address: str, username: str, password: str, parent: Path) -> str:
+    address = private_ipv4(address)
+    if not username.strip() or not password:
+        raise ValueError('Enter your WEB username and password')
+    if not parent.is_dir():
+        raise ValueError('Choose an existing output folder')
+    return address
+
+
+def export_web(address: str, username: str, password: str, parent: Path,
+               report: bool = False, *, require_admin: bool = False,
+               progress=lambda _: None, cancelled=lambda: False) -> Result:
+    """Download only the supplied WEB account's configuration."""
+    address = _validate_export(address, username, password, parent)
+    download = _download_web(address, username, password, report,
+                             require_admin=require_admin, progress=progress,
+                             cancelled=cancelled)
+    try:
+        ensure_active(cancelled)
+    except CancelledError as exc:
+        if not download.logged_out:
+            raise CancelledError(f'{exc} {_LOGOUT_WARNING}') from exc
+        raise
+    return _save_download(parent, download, report, progress=progress)
+
+
+@dataclass(frozen=True)
+class FullWebResult:
+    result: Result
+    admin_password: str | None = field(repr=False)
+
+
+def export_full_web(address: str, username: str, password: str, parent: Path,
+                    report: bool = False, *, progress=lambda _: None,
+                    cancelled=lambda: False) -> FullWebResult:
+    """Full workflow using only this router and its explicitly authorized export.
+
+    Start with the supplied WEB login (often the router label). If it is not
+    already an administrator session, reuse the console's exact active-account
+    selection from the downloaded XML, then try one administrator session on
+    the very same address. No credentials from unrelated files or routers are
+    accepted. The verified admin password is handed to the caller only in
+    memory for the existing Telnet workflow; None means no Telnet access (the
+    saved WEB export may be partial, or its logout unconfirmed). The
+    intermediate backup is saved only on partial failure.
+    """
+    address = _validate_export(address, username, password, parent)
+    username = username.strip()
+    if username.lower() == 'admin':
+        username = 'admin'
+    first = _download_web(address, username, password, report,
+                          progress=progress, cancelled=cancelled)
+    def finish_admin(download: _WebDownload, administrator_password: str, *,
+                     status: dict[str, str] | None = None) -> FullWebResult:
+        warning = ('' if download.logged_out else
+                   'The administrator WEB backup was saved, but Telnet collection was skipped because WEB logout was not confirmed.')
+        result = _save_download(parent, download, report, progress=progress, status=status, warning=warning)
+        return FullWebResult(result, administrator_password if download.logged_out else None)
+
+    if first.role == '1':
+        return finish_admin(first, password)
+
+    def partial(reason: str) -> FullWebResult:
+        warning = (f'{reason} Only the supplied WEB account’s configuration was saved. '
+                   'The administrator and Telnet exports were not completed.')
+        return FullWebResult(_save_download(parent, first, report, progress=progress, warning=warning), None)
+
+    # Do not attempt another login when an initial administrator login failed
+    # its role check, or while the previous WEB session may still be open.
+    if username == 'admin':
+        return partial('The supplied account did not have a confirmed administrator session.')
+    if not first.logged_out:
+        return partial('The initial WEB session did not confirm logout; no further login was attempted.')
+    try:
+        ensure_active(cancelled)
+        progress('Reading the administrator account from this router’s backup…')
+        admin_password = find_admin_password(records(first.xml))
+    except CancelledError:
+        return partial('Full export cancelled after the first WEB download.')
+    except (ValueError, LookupError):
+        return partial('An active administrator account was not available in the WEB backup.')
+    try:
+        ensure_active(cancelled)
+        progress('Requesting administrator WEB configuration…')
+        admin = _download_web(address, 'admin', admin_password, report,
+                              require_admin=True, progress=progress, cancelled=cancelled)
+    except CancelledError:
+        return partial('Administrator WEB export cancelled. Check that the WEB session is closed.')
+    except (ValueError, OSError, LookupError):
+        # Never publish a remote error body or an authentication exception that
+        # might contain the administrator credential.
+        return partial('Administrator WEB export failed. Check router permissions and open WEB sessions.')
+    return finish_admin(admin, admin_password, status=admin.status or first.status)

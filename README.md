@@ -7,7 +7,7 @@ Export and inspect your router's configuration, decrypt a saved backup offline, 
 | Application | Scope |
 | --- | --- |
 | **Configuration Exporter** · desktop | Guided router export, local backup extraction/rebuilding, and a workspace for inspecting previous exports. |
-| **Configuration Exporter** · console | The unchanged original command-line workflow, including the original account handling and full export. |
+| **Configuration Exporter** · console | The unchanged original command-line workflow for terminal and scripted use. |
 
 ## Console: getting started
 
@@ -85,10 +85,10 @@ python zte_gui.py
 
 Connect to your router's local network. Choose the output folder (each export gets a new directory), then choose the scope:
 
-- **WEB export** uses the WEB account you supply, including the username and password printed on the router's label. It does not open Telnet.
-- **Full export** uses administrator WEB credentials you explicitly provide. It exports the administrator configuration and attempts to collect the internal device parameters and database using the original Telnet protocol. The desktop app does not automatically reuse passwords from a decrypted configuration. Use the WEB export with the optional credentials report first if you only have the credentials from the label.
+- **Full export (default)** uses the WEB username and password printed on the router's label, just like the console exporter. After downloading the initial configuration, it uses the active administrator account from that same device's backup to obtain the full WEB configuration, then attempts to collect the internal device parameters and database over Telnet. If you enter an administrator account directly, the intermediate export is skipped. Confirm that you own or may administer the router before starting.
+- **WEB export** returns only the configuration available to the WEB account you enter. It does not initiate a second login or open Telnet.
 
-You can choose whether to save the credentials report. For a full export, the default is to request closure of confirmed Telnet access; you can explicitly keep it available instead. The app asks for existing Telnet credentials if needed. The close result indicates whether the request was accepted, not whether the listener has been independently verified as closed. If Telnet collection is unsuccessful, the successful WEB export remains available.
+The credentials report is enabled by default for full export and optional in either scope; the administrative WEB export works regardless of that option. By default, the tool requests closure of confirmed Telnet access; you can explicitly keep it available instead. The app asks for existing Telnet credentials if needed. The close result indicates whether the request was accepted, not whether the listener has been independently verified as closed. If the administrator step cannot complete, the initial WEB export remains available with a warning. If Telnet collection fails, the successful full WEB export remains available.
 
 ### Local files
 

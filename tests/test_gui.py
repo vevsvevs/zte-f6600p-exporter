@@ -57,23 +57,42 @@ class WindowTests(unittest.TestCase):
 
     def test_scope_and_navigation_clear_sensitive_fields(self):
         w = self.window
-        self.assertTrue(w.account.isChecked())
+        self.assertTrue(w.full.isChecked())
+        self.assertEqual(w.user.text(), 'user')
+        self.assertFalse(w.user.isReadOnly())
         self.assertEqual(w.router_password.echoMode(), gui.QLineEdit.Password)
-        self.assertFalse(w.keep_telnet.isVisible())
-        self.assertFalse(w.router_report.isChecked())
+        self.assertTrue(w.keep_telnet.isVisible())
+        self.assertFalse(w.keep_telnet.isChecked())
+        self.assertTrue(w.authorized.isVisible())
+        self.assertFalse(w.authorized.isChecked())
+        self.assertTrue(w.router_report.isChecked())
+        w.router_report.click()  # Opt out of saving a readable report for full export.
         w.user.setText('example-user')
         w.router_password.setText('example-password')
+        w.authorized.click()
+        w.account.click()
+        self.assertEqual(w.user.text(), 'example-user')
+        self.assertFalse(w.user.isReadOnly())
+        self.assertEqual(w.router_password.text(), '')
+        self.assertFalse(w.keep_telnet.isVisible())
+        self.assertFalse(w.authorized.isVisible())
+        self.assertFalse(w.router_report.isChecked())
+        w.router_report.click()
+        w.router_password.setText('another-password')
         w.full.click()
-        self.assertEqual(w.user.text(), 'admin')
-        self.assertTrue(w.user.isReadOnly())
+        self.assertEqual(w.user.text(), 'example-user')
+        self.assertFalse(w.user.isReadOnly())
         self.assertEqual(w.router_password.text(), '')
         self.assertTrue(w.keep_telnet.isVisible())
         self.assertFalse(w.keep_telnet.isChecked())
         self.assertFalse(w.authorized.isChecked())
+        self.assertFalse(w.router_report.isChecked())  # Earlier full-mode choice is preserved.
+        w.user.setText('admin')
         w.router_password.setText('admin-password')
         w.account.click()
-        self.assertEqual(w.user.text(), 'example-user')
+        self.assertEqual(w.user.text(), 'admin')
         self.assertEqual(w.router_password.text(), '')
+        self.assertTrue(w.router_report.isChecked())  # Earlier WEB-only choice is preserved.
         w.router_password.setText('another-password')
         w.tabs.button(gui.FILES).click()
         self.assertEqual(w.router_password.text(), '')
@@ -82,8 +101,9 @@ class WindowTests(unittest.TestCase):
         w.tabs.button(gui.ROUTER).click()
         self.assertEqual(w.file_password.text(), '')
 
-    def test_web_action_defaults_to_supplied_account_and_opens_workspace(self):
+    def test_web_only_action_uses_supplied_account_and_opens_workspace(self):
         w = self.window
+        w.account.click()
         w.router_password.setText('example')
         w.router_dest.setText(str(self.folder))
         with patch.object(gui, 'export_router', return_value=gui.Result(self.folder)) as web:
@@ -101,9 +121,9 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(w.status.objectName(), 'success')
         self.assertNotIn('example', w.log.toPlainText())
 
-    def test_complete_export_requires_explicit_confirmation(self):
+    def test_default_complete_export_uses_label_credentials_and_requires_confirmation(self):
         w = self.window
-        w.full.click()
+        self.assertTrue(w.full.isChecked())
         w.router_password.setText('example')
         w.router_dest.setText(str(self.folder))
         with patch.object(gui, 'export_router', return_value=gui.Result(self.folder)) as web:
@@ -112,8 +132,31 @@ class WindowTests(unittest.TestCase):
             web.assert_not_called()
             self.assertIn('Confirm', w.status.text())
             w.authorized.click()
+            w.ip.setText('192.168.0.1')
+            self.assertFalse(w.authorized.isChecked())
+            w.action.click()
+            web.assert_not_called()
+            w.authorized.click()
+            w.router_report.setChecked(False)
+            w.action.click()
+            self.assertEqual(w.router_password.text(), '')
+            self.wait_job()
+            args, kw = web.call_args
+            self.assertEqual(args, ('192.168.0.1', 'user', 'example', self.folder))
+            self.assertTrue(kw['full'])
+            self.assertFalse(kw['report'])
+            self.assertFalse(kw['keep_telnet'])
+        self.assertEqual(w.status.objectName(), 'success')
+        self.assertNotIn('example', w.log.toPlainText())
+
+    def test_complete_export_accepts_direct_admin_credentials(self):
+        w = self.window
+        w.user.setText('admin')
+        w.router_password.setText('example')
+        w.router_dest.setText(str(self.folder))
+        with patch.object(gui, 'export_router', return_value=gui.Result(self.folder)) as web:
+            w.authorized.click()
             w.keep_telnet.click()
-            w.router_report.click()
             w.action.click()
             self.wait_job()
             args, kw = web.call_args
@@ -125,7 +168,7 @@ class WindowTests(unittest.TestCase):
 
     def test_existing_telnet_credentials_are_requested_on_main_thread(self):
         w = self.window
-        w.full.click()
+        w.user.setText('admin')
         w.authorized.click()
         w.router_password.setText('administrator')
         w.router_dest.setText(str(self.folder))
@@ -150,6 +193,7 @@ class WindowTests(unittest.TestCase):
 
     def test_router_cancel_waits_for_cleanup_and_keeps_partial_workspace(self):
         w = self.window
+        w.authorized.click()
         w.router_password.setText('example')
         w.router_dest.setText(str(self.folder))
 

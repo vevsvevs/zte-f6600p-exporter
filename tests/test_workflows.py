@@ -36,6 +36,7 @@ class LocalWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         self.network = self.enterContext(patch.object(flow, 'export_web', side_effect=AssertionError('network')))
+        self.full_network = self.enterContext(patch.object(flow, 'export_full_web', side_effect=AssertionError('network')))
 
     def test_native_auto_detect_and_legacy_compatibility(self):
         source = self.folder / 'db.xml'  # format, not filename, determines workflow
@@ -89,6 +90,8 @@ class RouterWorkflowTests(unittest.TestCase):
         self.out.mkdir()
         (self.out / 'webcfg_dbase.xml').write_bytes(XML)
         self.export = self.enterContext(patch.object(flow, 'export_web', return_value=Result(self.out)))
+        self.full_export = self.enterContext(patch.object(
+            flow, 'export_full_web', return_value=web.FullWebResult(Result(self.out), 'verified admin password')))
         self.sock = Mock()
         self.probe = self.enterContext(patch.object(flow, 'probe_existing_telnet', return_value=('open', self.sock)))
         self.connect = self.enterContext(patch.object(flow.socket, 'create_connection', return_value=Mock()))
@@ -104,26 +107,30 @@ class RouterWorkflowTests(unittest.TestCase):
         result = self.request(username='user', password='label password', report=False)
         self.assertEqual(result.path, self.out)
         self.assertEqual(self.export.call_args.args[1:3], ('user', 'label password'))
-        self.assertFalse(self.export.call_args.kwargs['require_admin'])
+        self.full_export.assert_not_called()
         self.probe.assert_not_called()
         self.session.assert_not_called()
 
-    def test_full_requires_explicit_admin_never_reads_password_from_xml(self):
-        with self.assertRaisesRegex(ValueError, 'administrator credentials'):
-            self.request(username='user', password='label password', full=True)
+    def test_full_label_flow_uses_verified_admin_for_factory_session(self):
+        self.probe.return_value = ('unresponsive', None)
+        self.session.return_value.open.return_value = ('temporary', 'temporary password')
+        result = self.request(username='user', password='label password', full=True, report=False)
+        self.assertFalse(result.warning)
+        self.assertEqual(self.full_export.call_args.args,
+                         ('192.168.1.1', 'user', 'label password', self.folder, False))
         self.export.assert_not_called()
-        self.probe.assert_not_called()
-        with self.assertRaises(flow.CancelledError):
-            self.request(username='user', full=True, ask_admin=lambda: None)
-        self.export.assert_not_called()
+        self.assertEqual(self.session.call_count, 2)
+        for call in self.session.call_args_list:
+            self.assertEqual(call.args, ('192.168.1.1', 'verified admin password', bytes(6)))
+        self.assertTrue((self.out / 'telnet_dbase.xml').is_file())
 
     def test_full_existing_listener_collects_in_same_directory_and_requests_close(self):
         progress = Mock()
         result = self.request(username='ADMIN', full=True, progress=progress,
                               ask_telnet=lambda: ('synth-user', 'synth-pass'))
         self.assertFalse(result.warning)
-        self.assertEqual(self.export.call_args.args[1], 'admin')
-        self.assertTrue(self.export.call_args.kwargs['require_admin'])
+        self.assertEqual(self.full_export.call_args.args[1], 'ADMIN')
+        self.export.assert_not_called()
         self.shell.assert_called_once_with('192.168.1.1', 'synth-user', 'synth-pass', existing_socket=self.sock)
         self.shell.return_value.close.assert_called_once()
         self.session.return_value.request_close.assert_called_once()
@@ -134,14 +141,15 @@ class RouterWorkflowTests(unittest.TestCase):
         self.assertTrue(any('not verified' in call.args[0] for call in progress.call_args_list))
         self.assertFalse(any('synth-pass' in call.args[0] for call in progress.call_args_list))
 
-    def test_full_explicit_admin_prompt_passes_only_supplied_password(self):
-        result = self.request(username='user', password='label password', full=True,
-                              ask_admin=lambda: 'separate admin password', ask_telnet=lambda: None)
-        self.assertEqual(self.export.call_args.args[1:3], ('admin', 'separate admin password'))
-        self.assertIn('WEB export was saved', result.warning)
-        self.sock.close.assert_called_once()
+    def test_partial_web_export_never_starts_telnet(self):
+        partial = Result(self.out, 'Only the supplied WEB account was exported.')
+        self.full_export.return_value = web.FullWebResult(partial, None)
+        result = self.request(username='user', password='label password', full=True)
+        self.assertEqual(partial, result)
+        self.export.assert_not_called()
+        self.probe.assert_not_called()
         self.session.assert_not_called()
-        self.assertTrue((self.out / 'telnet_show2.txt').is_file())
+        self.assertFalse((self.out / 'telnet_show2.txt').exists())
 
     def test_probe_failure_preserves_web_without_attempting_activation(self):
         self.probe.side_effect = ConnectionError('private remote response')
@@ -164,9 +172,9 @@ class RouterWorkflowTests(unittest.TestCase):
         def web_saved(*args, **kwargs):
             nonlocal cancel
             cancel = True
-            return Result(self.out)
+            return web.FullWebResult(Result(self.out), 'verified admin password')
 
-        self.export.side_effect = web_saved
+        self.full_export.side_effect = web_saved
         result = self.request(full=True, cancelled=lambda: cancel)
         self.assertIn('WEB export was saved', result.warning)
         self.probe.assert_not_called()

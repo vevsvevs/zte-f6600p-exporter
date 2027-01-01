@@ -3,8 +3,8 @@
 
 The original console entry point remains unchanged. This module reuses the
 existing protocol client for explicitly authorized administrator operations,
-with the desktop's bounded transport and file handling. It never uses a
-password discovered in exported XML to authenticate another account.
+with the desktop's bounded transport and file handling. The full workflow
+starts from the supplied WEB account, just like the original CLI.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from zte_files import (
     readout_identity, rebuild, safe_write, save_xml, serial_hint, unpack_web,
 )
 from zte_http import RouterSession, private_ipv4
-from zte_web import export_web
+from zte_web import export_full_web, export_web
 from zte_f6600p_export import (
     FactoryTelnet, TelnetShell, probe_existing_telnet, route_interface,
     telnet_readout,
@@ -237,36 +237,28 @@ def _collect_telnet(address: str, admin_password: str, result: Result, *,
 
 def export_router(address: str, username: str, password: str, parent: Path, *,
                   full: bool = False, report: bool = True, keep_telnet: bool = False,
-                  ask_telnet=None, progress=lambda _: None, cancelled=lambda: False,
-                  ask_admin=None) -> Result:
-    """Export the explicit WEB account, optionally including internal hardware data.
+                  ask_telnet=None, progress=lambda _: None, cancelled=lambda: False) -> Result:
+    """Export the explicit WEB account, or the selected router's full configuration.
 
-    Full is an explicit administrator action. A user who starts from a normal
-    account can enter administrator credentials in a separate prompt; we never
-    silently authenticate using an administrator password found in the export.
-    The cancellation callback is checked between bounded, synchronous protocol
-    operations. After the WEB export is saved, further failures return a partial
-    Result so the desktop still offers access to the completed files.
+    Full is an explicit action: use the original WEB-account workflow to get
+    the administrator backup, then collect internal hardware data. WEB-only
+    never uses the second account or Telnet. Completed WEB output survives
+    further failures or cancellation; credentials remain in memory except for
+    the requested local export files.
     """
     address, username, parent = private_ipv4(address), username.strip(), Path(parent)
     if not parent.is_dir():
         raise ValueError('Choose an existing output folder')
     ensure_active(cancelled)
-    if full:
-        if username.lower() != 'admin':
-            if ask_admin is None:
-                raise ValueError('Full export requires explicit administrator credentials. Enter the admin password.')
-            password = ask_admin()
-            if password is None:
-                raise CancelledError('Administrator login cancelled.')
-        username = 'admin'
     if not username or not password:
         raise ValueError('Enter your WEB username and password')
-    ensure_active(cancelled)
-    result = export_web(address, username, password, parent, report,
-                        require_admin=full, progress=progress, cancelled=cancelled)
     if not full:
-        return result
+        return export_web(address, username, password, parent, report,
+                          progress=progress, cancelled=cancelled)
+    web = export_full_web(address, username, password, parent, report,
+                          progress=progress, cancelled=cancelled)
+    if web.admin_password is None:
+        return web.result
     progress('WEB export saved.')
-    return _collect_telnet(address, password, result, keep_telnet=keep_telnet,
+    return _collect_telnet(address, web.admin_password, web.result, keep_telnet=keep_telnet,
                            ask_telnet=ask_telnet, progress=progress, cancelled=cancelled)

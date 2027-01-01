@@ -364,16 +364,16 @@ class Window(QWidget):
         page, layout = scrolled_page('Export from the router',
             'Connect to the local network and choose how much of the configuration to export.')
         self.pages.addWidget(page)
-        self.account = QRadioButton('WEB configuration — supplied account only')
         self.full = QRadioButton('Complete device export — administrator WEB and Telnet')
-        self.account.setChecked(True)
+        self.account = QRadioButton('WEB configuration — supplied account only')
+        self.full.setChecked(True)
         self.account.setAccessibleName('WEB-only export')
         self.full.setAccessibleName('Complete device export')
         scope = QWidget()
         scope_layout = QVBoxLayout(scope)
         scope_layout.setContentsMargins(0, 0, 0, 0)
-        scope_layout.addWidget(self.account)
         scope_layout.addWidget(self.full)
+        scope_layout.addWidget(self.account)
         self.scope_hint = label('', 'hint')
         self.scope_hint.setMinimumHeight(48)
         scope_layout.addWidget(self.scope_hint)
@@ -382,20 +382,23 @@ class Window(QWidget):
         user_group, self.user = field('WEB username', 'user')
         self.router_password_group, self.router_password = field('WEB password', secret=True)
         self.authorized = QCheckBox('I own this router or have permission to administer it')
+        self.ip.textChanged.connect(lambda _: self.authorized.setChecked(False))
         layout.addWidget(card('Connection', row(ip_group, user_group), self.router_password_group,
                               self.authorized))
         self.router_dest_group, self.router_dest = field('Save in', str(Path.home()),
                                                          browse=lambda: self.choose_dest(self.router_dest))
         self.router_report = QCheckBox('Also save a plain-text credentials report')
+        self.router_report.setToolTip('Optional output file; not needed to perform a complete export.')
         self.keep_telnet = QCheckBox('Leave Telnet enabled after the export')
         self.keep_hint = label('Default: request Telnet closure after collection; the request does not verify that the port is closed.', 'hint')
         self.keep_hint.setMinimumHeight(32)
         layout.addWidget(card('Output', self.router_dest_group, self.router_report, self.keep_telnet,
                               self.keep_hint))
         layout.addStretch()
-        self._account_name = 'user'
+        self._report_preferences = {True: True, False: False}
+        self._router_scope = None
         self.full.toggled.connect(self.update_scope)
-        self.update_scope(False)
+        self.update_scope(True)
 
     def _make_file_page(self):
         page, layout = scrolled_page('Work with local files',
@@ -451,22 +454,20 @@ class Window(QWidget):
         self.status.setText(text)
 
     def update_scope(self, full):
-        if full:
-            self._account_name = self.user.text()
-            self.user.setText('admin')
-        elif self.user.text() == 'admin' and self._account_name:
-            self.user.setText(self._account_name)
-        self.user.setReadOnly(full)
+        if self._router_scope is not None:
+            self._report_preferences[self._router_scope] = self.router_report.isChecked()
+        self._router_scope = full
+        self.router_report.setChecked(self._report_preferences[full])
         self.router_password.clear()
-        self.router_password_group.caption.setText('Administrator WEB password' if full else 'WEB password')
-        self.router_password.setAccessibleName(self.router_password_group.caption.text())
         self.authorized.setVisible(full)
         self.authorized.setChecked(False)
         self.keep_telnet.setVisible(full)
         self.keep_telnet.setChecked(False)
         self.keep_hint.setVisible(full)
-        self.scope_hint.setText('Full export requires administrator credentials. If you only have label credentials, run WEB-only with the report enabled first.'
-            if full else 'Use the WEB username and password printed on the router label, or your existing WEB account.')
+        self.scope_hint.setText('Use the WEB login printed on the router label or administrator credentials. '
+                                'If needed, the app obtains the administrator account from this router’s '
+                                'backup and signs in to the same router before collecting WEB and Telnet settings.'
+            if full else 'Exports WEB settings available to the supplied account only, with no additional sign-in or Telnet.')
 
     def select(self, page):
         if self.worker or page == self.page:
@@ -621,9 +622,6 @@ class Window(QWidget):
             raise ValueError('Enter your WEB username and password.')
         if full and not self.authorized.isChecked():
             raise ValueError('Confirm that you own or may administer this router.')
-        if full and user != 'admin':
-            raise ValueError('Complete export requires the administrator WEB account.')
-
         def run(worker):
             return export_router(address, user, password, dest, full=full, report=report,
                                  keep_telnet=keep, ask_telnet=worker.ask_telnet,
