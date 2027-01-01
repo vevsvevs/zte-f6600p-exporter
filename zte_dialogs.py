@@ -6,117 +6,16 @@ All network and file operations are owned by the workbench's background task.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from pathlib import Path
-import re
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from zte_files import SERIAL, backup_path, serial_hint
-from zte_http import private_ipv4
+from zte_desktop_core import (
+    RouterRequest, RebuildRequest, UnpackRequest, make_router_request,
+    make_unpack_request, make_rebuild_request, make_telnet_credentials,
+)
+from zte_files import backup_path, serial_hint
 from zte_workflows import native_identity_hint
-
-
-@dataclass(frozen=True)
-class RouterRequest:
-    host: str
-    username: str
-    password: str = field(repr=False)
-    output_dir: Path
-    full: bool = True
-    report: bool = True
-    keep_telnet: bool = False
-
-
-@dataclass(frozen=True)
-class UnpackRequest:
-    source: Path
-    output_dir: Path
-    password: str = field(default='', repr=False)
-    serial: str = ''
-    mac1: str = ''
-    report: bool = True
-
-
-@dataclass(frozen=True)
-class RebuildRequest:
-    source: Path
-    output_dir: Path
-    password: str = field(repr=False)
-    serial: str
-
-
-def _output_dir(value: str | Path) -> Path:
-    if not str(value).strip():
-        raise ValueError('Choose an output folder.')
-    directory = Path(str(value).strip()).expanduser().absolute()
-    if not directory.is_dir():
-        raise ValueError('Choose an existing output folder.')
-    return directory
-
-
-def make_router_request(host: str, username: str, password: str, output_dir: str | Path,
-                        *, full: bool, report: bool, keep_telnet: bool,
-                        authorized: bool) -> RouterRequest:
-    address, username = private_ipv4(host.strip()), username.strip()
-    if not username or not password:
-        raise ValueError('Enter your WEB username and password.')
-    if full and not authorized:
-        raise ValueError('Confirm that you own or may administer this router.')
-    return RouterRequest(address, username, password, _output_dir(output_dir),
-                         full, report, keep_telnet if full else False)
-
-
-def make_unpack_request(source: Path, kind: str, output_dir: str | Path, *,
-                        password: str = '', serial: str = '', mac1: str = '',
-                        report: bool = True) -> UnpackRequest:
-    directory = _output_dir(output_dir)
-    source = Path(source).absolute()
-    if not source.is_file():
-        raise ValueError('The selected backup is no longer available.')
-    if kind == 'web':
-        if not password:
-            raise ValueError('Enter the original backup password.')
-        return UnpackRequest(source, directory, password, report=report)
-    if kind != 'native':
-        raise ValueError('Select a WEB backup or a native Type 6 database.')
-    serial = serial.strip().upper()
-    if not (SERIAL.fullmatch(serial) or re.fullmatch(r'[0-9A-F]{8}', serial)):
-        raise ValueError('Enter the GPON serial or its eight hexadecimal digits.')
-    mac_text = mac1.strip().replace(':', '').replace('-', '').upper()
-    if not re.fullmatch(r'[0-9A-F]{12}', mac_text):
-        raise ValueError('Enter a valid MAC1 address (six hexadecimal bytes).')
-    mac_text = ':'.join(mac_text[i:i + 2] for i in range(0, 12, 2))
-    return UnpackRequest(source, directory, serial=serial, mac1=mac_text, report=False)
-
-
-def make_rebuild_request(source: Path, output_dir: str | Path, password: str,
-                         confirmation: str, serial: str) -> RebuildRequest:
-    if not password:
-        raise ValueError('Choose a WEB restore password.')
-    if password != confirmation:
-        raise ValueError('The passwords do not match.')
-    serial = serial.strip().upper()
-    if not SERIAL.fullmatch(serial):
-        raise ValueError('Enter four vendor letters and eight hexadecimal digits (e.g. ZTEG12345678).')
-    path = Path(source).absolute()
-    if path.is_dir():
-        path = path / 'webcfg_dbase.xml'
-    if not path.is_file():
-        raise ValueError('The XML source is no longer available.')
-    directory = _output_dir(output_dir)
-    if backup_path(path, directory).exists():
-        raise ValueError('The output backup already exists. Choose another folder.')
-    return RebuildRequest(path, directory, password, serial)
-
-
-def make_telnet_credentials(username: str, password: str) -> tuple[str, str]:
-    if any(c in value for value in (username, password) for c in ('\n', '\r', '\x00')):
-        raise ValueError('Invalid Telnet credentials.')
-    username = username.strip()
-    if not username or not password:
-        raise ValueError('Enter both Telnet credentials, or skip Telnet.')
-    return username, password
 
 
 class _TaskDialog(tk.Toplevel):

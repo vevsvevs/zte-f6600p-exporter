@@ -1,4 +1,4 @@
-name: Test and build the lightweight desktop app
+name: Test and build the modern WebView workbench
 
 on:
   push:
@@ -28,55 +28,65 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install desktop dependencies
-        run: python -m pip install -r requirements-gui.txt
-      - name: Install the Windows build tool
-        if: runner.os == 'Windows'
-        run: python -m pip install "pyinstaller>=6,<7"
-      - name: Prepare the Linux virtual display
+      - name: Install application dependencies
+        run: python -m pip install -r requirements-webui.txt
+      - name: Prepare the Linux virtual display for the legacy Tk tests
         if: runner.os == 'Linux'
         run: |
           if ! command -v xvfb-run >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y xvfb xauth
           fi
-      - name: Run offline tests (Linux, including desktop)
+      - name: Run offline tests (Linux)
         if: runner.os == 'Linux'
         run: |
           xvfb-run -a python -c "import tkinter as tk; w = tk.Tk(); w.destroy()"
           xvfb-run -a python -m unittest discover -v
-      - name: Capture the workbench with synthetic data (Linux)
+      - name: Exercise and capture modern frontend with the real local bridge
         if: runner.os == 'Linux'
         run: |
-          python -m pip install Pillow
-          xvfb-run -a -s '-screen 0 1280x900x24' python scripts/capture_workbench.py preview
+          python -m pip install playwright
+          if ! command -v google-chrome >/dev/null; then
+            python -m playwright install --with-deps chromium
+          fi
+          python scripts/smoke_webui.py preview --log-preview
       - name: Save window previews
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workbench-preview-linux
+          name: modern-workbench-preview
           path: preview/*.png
           if-no-files-found: error
           retention-days: 7
-      - name: Run offline tests (Windows, including desktop)
+      - name: Run offline tests (Windows)
         if: runner.os == 'Windows'
         run: |
           python -c "import tkinter as tk; w = tk.Tk(); w.destroy()"
           python -m unittest discover -v
-      - name: Build the desktop application
+      - name: Install the Windows build tool
         if: runner.os == 'Windows'
-        run: python -m PyInstaller --onefile --windowed --clean --noconfirm --name ZTE-F6600P-GUI zte_gui.py
-      - name: Check that the window opens and closes
+        run: python -m pip install "pyinstaller>=6,<7"
+      - name: Build the modern desktop application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --onefile --windowed --clean --noconfirm `
+            --name ZTE-F6600P-GUI --add-data 'webui;webui' --collect-data webview `
+            --hidden-import webview.platforms.winforms --hidden-import webview.platforms.edgechromium `
+            --exclude-module tkinter --exclude-module _tkinter --exclude-module PyQt5 --exclude-module PyQt6 `
+            --exclude-module PySide2 --exclude-module PySide6 --exclude-module cefpython3 zte_web_gui.py
+      - name: Check system WebView2, JS bridge and workspace in the packed executable
         if: runner.os == 'Windows'
         timeout-minutes: 2
         run: |
-          $app = Start-Process .\dist\ZTE-F6600P-GUI.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          $app = Start-Process .\dist\ZTE-F6600P-GUI.exe -ArgumentList '--smoke-test','--smoke-log','smoke-webview.txt' -Wait -PassThru
+          if (Test-Path smoke-webview.txt) { Get-Content smoke-webview.txt }
           exit $app.ExitCode
       - name: Save the desktop build
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: zte-f6600p-workbench-windows-x64
+          name: zte-f6600p-modern-windows-x64
           path: dist/ZTE-F6600P-GUI.exe
           if-no-files-found: error
           retention-days: 7

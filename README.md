@@ -11,30 +11,26 @@ Export and inspect your router's configuration, decrypt a saved backup offline, 
 
 ## Desktop workbench
 
-The lightweight desktop application is a single window for working with a router or local configuration. It uses Python's standard **Tkinter/ttk**, with no Qt dependency. Download the Windows x64 artifact from the [desktop workflow](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/desktop.yml), or launch it from an installation of Python 3.11+ with Tk:
-
-```bash
-python -m pip install -r requirements-gui.txt
-python zte_gui.py
-```
-
-The launcher starts at 560×280 and expands into a 790×548 workspace when a configuration is opened.
-
-![Workbench with a synthetic export, captured using Tk on Linux](docs/gui.png)
-
-See also the [compact launcher](docs/gui-launcher.png) and the [connection dialog](docs/gui-connect.png). All screenshots use synthetic data.
+The modern desktop app uses a local HTML/CSS interface in the system Microsoft Edge WebView2 Runtime, rather than bundling Qt or an entire browser. The Windows x64 executable runs without a Python installation. It requires the [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) on Windows 10/11; if it is missing, install the runtime once. Download the [desktop workflow artifact](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/desktop.yml).
 
 Start with the three source actions:
 
-- **Connect to router** — enter the WEB login printed on the router label (or the administrator login). The default complete export follows the same automatic administrator and Telnet workflow as the console, after confirming you have permission to administer the device. You can choose WEB-only, report generation, output folder and whether to leave Telnet enabled.
-- **Open file** — select an encrypted WEB backup, native Type 6 database or XML. The format is detected; encrypted files prompt only for the required password or device identity. XML opens directly in the workspace.
-- **Open folder** — return to an existing export without connecting to a router again.
+- **Connect to router** — enter the WEB username and password printed on the router label (or the administrator login). The default complete export follows the same automatic administrator and Telnet workflow as the console, after confirming you have permission to administer the device. You can choose WEB-only, report generation, output folder and whether to leave Telnet enabled.
+- **Open backup** — select an encrypted WEB backup, native Type 6 database or XML. The format is detected; encrypted files prompt only for the required password or device identity. XML opens directly in the workspace.
+- **Open export folder** — return to an existing export without connecting to a router again.
 
-Results have descriptive names and show the actual file name, with read-only text preview, search and report navigation. Files may contain sensitive data; reveal the contents when you want to inspect them. Open the export folder in the file manager, or edit and rebuild the selected WEB XML directly from its context actions. Before launching the editor, the application creates a byte-exact copy and edits the original. A rebuilt backup is checked and saved as a new `.cfg`, not uploaded to the router. Restore using the router's own WEB interface.
+Results have descriptive names and show the actual file name, with read-only text preview, search and report navigation. Files may contain sensitive data; reveal the contents when you want to inspect them. Open the export folder in the file manager, or edit and rebuild the selected WEB XML directly from its context actions. Before launching the editor, the application creates a copy and edits the original. A rebuilt backup is checked and saved as a new `.cfg`, not uploaded to the router. Restore using the router's own WEB interface.
 
-The report is enabled by default for complete exports and optional in either scope. Telnet closure is requested by default; a successful close request is not independent confirmation that the port has closed. If administrator export or Telnet collection cannot complete, the available WEB export is preserved with a warning. A background operation shows its progress without blocking the window and is allowed to perform session cleanup when cancelled.
+The report is enabled by default for complete exports and optional in either scope. Telnet closure is requested by default. If administrator export or Telnet collection cannot complete, the available WEB export is preserved with a warning. A background operation shows its progress without blocking the window and is allowed to perform session cleanup when cancelled.
 
-See [desktop architecture](docs/desktop-architecture.md) for module responsibilities. Run the offline suite with `python -m unittest discover -v` after installing the requirements. The desktop tests require a graphical display (on Linux, Xvfb works); no tests connect to a real router. The CI builds a standalone Windows GUI executable and tests its startup.
+For developers on Windows with Python 3.11+:
+
+```bash
+python -m pip install -r requirements-webui.txt
+python zte_web_gui.py
+```
+
+The previous Tkinter workbench remains available via `python zte_gui.py` after installing `requirements-gui.txt`. It is not bundled into the modern EXE. See [desktop architecture](docs/desktop-architecture.md) for the module responsibilities, tests and packaging.
 
 ## Console: getting started
 

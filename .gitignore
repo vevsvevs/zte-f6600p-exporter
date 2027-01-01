@@ -11,3 +11,8 @@ zte_export_*/
 webcfg_*
 telnet_*
 db_user_cfg.xml
+
+# Local desktop development outputs
+.webdeps/
+preview/
+smoke-webview.txt

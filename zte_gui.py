@@ -9,120 +9,15 @@ from __future__ import annotations
 
 import argparse
 import queue
-import threading
 import tkinter as tk
-from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
-from typing import Callable
 
 from zte_dialogs import router_dialog, unpack_dialog, rebuild_dialog, telnet_dialog
-from zte_files import CancelledError, Result, read_input
+from zte_desktop_core import FileInfo, Worker, _Outcome, inspect_file
+from zte_files import Result
 from zte_viewer import WorkspaceView
 from zte_workflows import export_router, open_backup, rebuild_backup
-
-
-@dataclass(frozen=True)
-class FileInfo:
-    path: Path
-    kind: str
-
-
-def inspect_file(path: Path) -> FileInfo:
-    actual, kind, _ = read_input(path)
-    return FileInfo(actual, kind)
-
-
-@dataclass
-class _Prompt:
-    ready: threading.Event = field(default_factory=threading.Event)
-    answer: tuple[str, str] | None = None
-
-
-@dataclass(frozen=True)
-class _Outcome:
-    value: object = None
-    message: str = ''
-    cancelled: bool = False
-
-
-class Worker:
-    """One operation and its UI event mailbox. No Tk calls in this class."""
-
-    def __init__(self, operation: Callable, *, secrets=()):
-        self.events = queue.Queue()
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._prompt: _Prompt | None = None
-        self._operation = operation
-        self._secrets = list(filter(None, secrets))
-        self.thread = threading.Thread(target=self._run, name='zte-job', daemon=False)
-
-    def start(self):
-        self.thread.start()
-
-    def cancelled(self):
-        return self._stop.is_set()
-
-    def request_cancel(self):
-        self._stop.set()
-        with self._lock:
-            if self._prompt is not None:
-                self._prompt.answer = None
-                self._prompt.ready.set()
-
-    def _redact(self, message, limit=2000):
-        text = str(message)
-        with self._lock:
-            for secret in self._secrets:
-                text = text.replace(secret, '[hidden]')
-        return text.strip()[:limit]
-
-    def progress(self, message):
-        self.events.put(('progress', self._redact(message)))
-
-    def ask_telnet(self):
-        # The worker waits on an event rather than creating a GUI dialog.
-        with self._lock:
-            if self.cancelled():
-                return None
-            prompt = self._prompt = _Prompt()
-            self.events.put(('telnet', prompt))
-        prompt.ready.wait()
-        with self._lock:
-            answer = None if self.cancelled() else prompt.answer
-            prompt.answer = None
-            self._prompt = None
-        return answer
-
-    def respond(self, prompt, answer):
-        with self._lock:
-            if prompt is self._prompt and not prompt.ready.is_set():
-                if answer and not self.cancelled():
-                    self._secrets.extend(filter(None, answer[1:]))
-                    prompt.answer = answer
-                prompt.ready.set()
-
-    def _run(self):
-        try:
-            value = self._operation(self)
-            if isinstance(value, Result):
-                value = Result(value.path, self._redact(value.warning, limit=6000))
-            outcome = _Outcome(value=value)
-        except CancelledError as exc:
-            outcome = _Outcome(message=self._redact(exc), cancelled=True)
-        except (ValueError, OSError) as exc:
-            # Workflow validation errors are user-facing, protocol failures are
-            # handled by the workflow itself. Mask all explicitly entered secrets.
-            outcome = _Outcome(message=self._redact(exc) or 'Operation failed.')
-        except Exception as exc:
-            # In particular, never dump arbitrary firmware/network response text.
-            outcome = _Outcome(message=f'Operation failed ({type(exc).__name__}).')
-        finally:
-            with self._lock:
-                self._secrets.clear()
-                self._operation = None
-        self.events.put(('done', outcome))
 
 
 # A restrained palette and spacing shared with the modal dialogs and viewer.

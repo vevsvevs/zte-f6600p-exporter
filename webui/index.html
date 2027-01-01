@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZTE F6600P · Configuration workbench</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-router" viewBox="0 0 24 24"><path d="M5 11V5m14 6V5M2.5 13h19v7h-19zM6 17h.1m3.9 0h.1m4.9 0h3"/><path d="M9 5a4.2 4.2 0 0 1 6 0m-4.5 2a2.1 2.1 0 0 1 3 0"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6m-12 5h8m-8 3h6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 19V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M3 9h18"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6m6 0a8 8 0 0 0-13.6-5.7M4 19v-6h6m-6 0a8 8 0 0 0 13.6 5.7"/></symbol>
+    <symbol id="i-location" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-8 8M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="8" r="4.5"/><path d="m11 11 9 9 2-2-2-2 1.5-1.5-3-3-1.5 1.5-3-3"/></symbol>
+    <symbol id="i-device" viewBox="0 0 24 24"><path d="M7 3v3m5-3v3m5-3v3M7 18v3m5-3v3m5-3v3M3 7h3m-3 5h3m-3 5h3m12-10h3m-3 5h3m-3 5h3"/><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx=".8"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="5" rx="1"/><path d="M5 8v12h14V8m-9 4h4"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4m-4 4v2"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M10.6 5.1 12 5c6.3 0 10 7 10 7a15.4 15.4 0 0 1-3.1 3.8M6.6 6.7A18.2 18.2 0 0 0 2 12s3.7 7 10 7a9.9 9.9 0 0 0 5.3-1.6m-7.5-7.6a3 3 0 0 0 4.4 4.4"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m14 5 5 5M4 20l5.5-1.2L20 8.3a2 2 0 0 0-5.7-5.7L3.8 13.1 3 19.5z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.1"/></symbol>
+  </svg>
+
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-router"></use></svg></span>
+      <span class="brand-text"><strong>ZTE F6600P</strong><small>Configuration workbench</small></span>
+    </div>
+    <div id="source-popover" class="source-popover" hidden>
+      <button id="new-source" class="button button-main" type="button" aria-expanded="false" aria-controls="source-menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg> New source
+        <svg class="icon chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+      </button>
+      <div id="source-menu" class="menu" hidden aria-label="Configuration sources">
+        <button type="button" data-action="connect"><svg class="icon" aria-hidden="true"><use href="#i-router"></use></svg> Connect to router</button>
+        <button type="button" data-action="browse-file"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg> Open backup or XML</button>
+        <button type="button" data-action="browse-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Open export folder</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="home-view" class="home" aria-labelledby="home-title">
+      <div class="home-head">
+        <h1 id="home-title">Open a configuration</h1>
+        <p>Choose where to start. Your configuration stays on your computer.</p>
+      </div>
+      <div class="source-grid" aria-label="Configuration sources">
+        <button class="source-card source-card-main" type="button" data-action="connect">
+          <span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-router"></use></svg></span>
+          <strong>Connect to router</strong>
+          <span>Export your WEB and internal device configuration.</span>
+          <svg class="icon card-arrow" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+        </button>
+        <button class="source-card" type="button" data-action="browse-file">
+          <span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg></span>
+          <strong>Open backup</strong>
+          <span>Decrypt a backup or inspect a WEB XML file.</span>
+          <svg class="icon card-arrow" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+        </button>
+        <button class="source-card" type="button" data-action="browse-folder">
+          <span class="source-icon"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></span>
+          <strong>Open export folder</strong>
+          <span>Continue working with a saved configuration.</span>
+          <svg class="icon card-arrow" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+        </button>
+      </div>
+    </section>
+
+    <section id="workspace-view" class="workspace" aria-label="Configuration workspace" hidden>
+      <div class="workspace-heading">
+        <div class="folder-summary">
+          <span class="folder-mark"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></span>
+          <div class="folder-text">
+            <h1 id="folder-name">Export folder</h1>
+            <p id="folder-path"></p>
+          </div>
+        </div>
+        <div class="workspace-actions">
+          <button type="button" class="button" data-action="open-location" title="Open folder in file manager">
+            <svg class="icon" aria-hidden="true"><use href="#i-location"></use></svg><span>Open folder</span>
+          </button>
+          <button type="button" class="button button-icon" data-action="refresh" title="Refresh workspace" aria-label="Refresh workspace">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="workspace-body">
+        <aside class="results-pane" aria-label="Export results">
+          <div class="pane-heading"><h2>Results</h2><span id="results-count"></span></div>
+          <div id="result-list" class="result-list" role="group" aria-label="Result files"></div>
+        </aside>
+        <article class="inspector" aria-label="Selected result">
+          <header id="file-heading" class="file-heading" hidden>
+            <div class="file-summary">
+              <h2 id="selected-label"></h2>
+              <p id="selected-meta"></p>
+            </div>
+            <div class="file-actions">
+              <button type="button" class="button" id="hide-preview" data-action="hide-preview" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-eye-off"></use></svg><span>Hide</span>
+              </button>
+              <button type="button" class="button" id="edit-xml" data-action="edit-xml" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg><span>Edit XML</span>
+              </button>
+              <button type="button" class="button button-main" id="build-backup" data-action="build-backup" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-archive"></use></svg><span>Build backup</span>
+              </button>
+            </div>
+          </header>
+          <section id="preview-placeholder" class="preview-placeholder">
+            <div class="placeholder-inner">
+              <span class="placeholder-mark"><svg class="icon" aria-hidden="true"><use id="placeholder-icon" href="#i-lock"></use></svg></span>
+              <h3 id="placeholder-title">Select a result</h3>
+              <p id="placeholder-text">The selected configuration will appear here.</p>
+              <button id="reveal-preview" class="button button-main" type="button" data-action="reveal-preview" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg> Show contents
+              </button>
+            </div>
+          </section>
+          <section id="preview-panel" class="preview-panel" aria-label="File preview" hidden>
+            <div class="preview-toolbar">
+              <label class="search-box">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                <input id="find-input" type="search" placeholder="Find in file" aria-label="Find in file" autocomplete="off" spellcheck="false">
+              </label>
+              <span id="find-count" class="search-count" role="status"></span>
+              <button class="button button-icon search-nav" type="button" id="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-chevron-up"></use></svg>
+              </button>
+              <button class="button button-icon search-nav" type="button" id="find-next" title="Next match (Enter)" aria-label="Next match" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+              </button>
+              <select id="report-sections" class="report-sections" aria-label="Jump to report section" hidden></select>
+            </div>
+            <div class="preview-scroll" id="preview-scroll" tabindex="0" aria-label="Read-only file content">
+              <pre id="preview-text"></pre>
+            </div>
+            <div id="preview-note" class="preview-note" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+              Preview limited to the first 2 MiB. Open the full file separately.
+            </div>
+          </section>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="activity-panel" class="activity-panel" aria-label="Operation activity" hidden>
+    <div class="activity-heading"><h2>Activity</h2><button class="button button-icon" type="button" data-action="toggle-activity" aria-label="Close activity"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+    <ul id="activity-list" class="activity-list"></ul>
+  </div>
+  <footer class="statusbar">
+    <div class="status-content" role="status" aria-live="polite">
+      <span id="status-indicator" class="status-indicator" aria-hidden="true"></span>
+      <span id="status-text">Starting workbench…</span>
+    </div>
+    <button id="cancel-export" class="button button-small button-danger" type="button" data-action="cancel-export" hidden>Cancel export</button>
+    <button id="activity-toggle" class="button button-small button-quiet" type="button" data-action="toggle-activity" aria-expanded="false" aria-controls="activity-panel">
+      <svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg> Activity
+      <svg class="icon chevron" aria-hidden="true"><use id="activity-chevron" href="#i-chevron-up"></use></svg>
+    </button>
+  </footer>
+
+  <dialog id="router-dialog" class="task-dialog" aria-labelledby="router-title">
+    <form id="router-form" autocomplete="off">
+      <header class="dialog-header">
+        <div><h2 id="router-title">Connect to router</h2><p>Use the WEB login printed on the device, or your administrator login.</p></div>
+        <button class="button button-icon button-quiet" type="button" data-close="router" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label class="field"><span>Router IPv4</span><input name="host" value="192.168.1.1" required autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>WEB username</span><input name="username" value="user" required autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>WEB password</span><input name="password" type="password" required autocomplete="new-password"></label>
+          <div class="field"><label for="router-output">Save in</label><div class="path-picker"><input id="router-output" name="output_dir" readonly required aria-label="Output folder"><button class="button button-icon" type="button" data-browse title="Choose output folder" aria-label="Choose output folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></button></div></div>
+        </div>
+        <fieldset class="scope-field">
+          <legend>Export scope</legend>
+          <div class="scope-options">
+            <label><input type="radio" name="scope" value="full" checked><span><strong>Full export</strong><small>WEB and internal data</small></span></label>
+            <label><input type="radio" name="scope" value="web"><span><strong>WEB only</strong><small>Provided account only</small></span></label>
+          </div>
+        </fieldset>
+        <p id="scope-hint" class="scope-hint">The full export can use administrator credentials from your backup.</p>
+        <div class="checks">
+          <label id="authorization-row" class="checkbox"><input type="checkbox" name="authorized"><span>I own or may administer this router</span></label>
+          <label class="checkbox"><input type="checkbox" name="report" checked><span>Save credentials report (plain text)</span></label>
+          <details id="advanced-options" class="advanced-options">
+            <summary>Advanced options <span>Telnet</span></summary>
+            <label class="checkbox"><input type="checkbox" name="keep_telnet"><span>Leave temporary Telnet access enabled</span></label>
+          </details>
+        </div>
+        <p class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="button" data-close="router">Cancel</button>
+        <button type="submit" class="button button-main">Export configuration <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="unpack-dialog" class="task-dialog" aria-labelledby="unpack-title">
+    <form id="unpack-form" autocomplete="off">
+      <header class="dialog-header">
+        <div><h2 id="unpack-title">Open backup</h2><p id="unpack-name"></p></div>
+        <button class="button button-icon button-quiet" type="button" data-close="unpack" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label id="unpack-web" class="field span-two"><span>Backup password</span><input name="password" type="password" autocomplete="new-password"></label>
+          <label id="unpack-serial-row" class="field" hidden><span>GPON serial</span><input name="serial" spellcheck="false" autocomplete="off" placeholder="e.g. ZTEG12345678"></label>
+          <label id="unpack-mac-row" class="field" hidden><span>MAC1</span><input name="mac1" spellcheck="false" autocomplete="off" placeholder="00:11:22:33:44:55"></label>
+          <div class="field span-two"><label for="unpack-output">Save in</label><div class="path-picker"><input id="unpack-output" name="output_dir" readonly required><button class="button" type="button" data-browse><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Browse</button></div></div>
+        </div>
+        <label id="unpack-report" class="checkbox"><input type="checkbox" name="report"><span>Save credentials report (plain text)</span></label>
+        <div class="form-note"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><span>Decryption is local. A new export folder is created and the original file is not changed.</span></div>
+        <p class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="button" data-close="unpack">Cancel</button>
+        <button type="submit" class="button button-main">Decrypt backup</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="rebuild-dialog" class="task-dialog" aria-labelledby="rebuild-title">
+    <form id="rebuild-form" autocomplete="off">
+      <header class="dialog-header">
+        <div><h2 id="rebuild-title">Build WEB backup</h2><p id="rebuild-name"></p></div>
+        <button class="button button-icon button-quiet" type="button" data-close="rebuild" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label class="field"><span>Restore password</span><input name="password" type="password" required autocomplete="new-password"></label>
+          <label class="field"><span>Repeat password</span><input name="confirmation" type="password" required autocomplete="new-password"></label>
+          <label class="field span-two"><span>GPON serial</span><input name="serial" required spellcheck="false" autocomplete="off" placeholder="e.g. ZTEG12345678"></label>
+          <div class="field span-two"><label for="rebuild-output">Save in</label><div class="path-picker"><input id="rebuild-output" name="output_dir" readonly required><button class="button" type="button" data-browse><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Browse</button></div></div>
+        </div>
+        <div class="form-note"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg><span>A new WEB backup is saved without overwriting existing files. Restore it using the router’s WEB interface.</span></div>
+        <p class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" class="button" data-close="rebuild">Cancel</button>
+        <button type="submit" class="button button-main">Build backup</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="telnet-dialog" class="task-dialog short-dialog" aria-labelledby="telnet-title">
+    <form id="telnet-form" autocomplete="off">
+      <header class="dialog-header"><div><h2 id="telnet-title">Existing Telnet access</h2><p>Enter the router’s current Telnet credentials, or skip this step and keep the WEB export.</p></div></header>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <label class="field"><span>Telnet username</span><input name="username" required autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Telnet password</span><input name="password" type="password" required autocomplete="new-password"></label>
+        </div>
+        <p class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer"><button type="button" class="button" data-close="telnet">Skip Telnet</button><button type="submit" class="button button-main">Continue</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="edit-dialog" class="task-dialog short-dialog" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <header class="dialog-header">
+        <div><h2 id="edit-title">Edit WEB XML</h2><p id="edit-name"></p></div>
+        <button class="button button-icon button-quiet" type="button" data-close="edit" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </header>
+      <div class="dialog-body">
+        <p class="body-message">A backup copy will be saved before the original file is opened in your text editor.</p>
+        <p class="body-message muted">Keep the original XML encoding. Editing this file does not change the router.</p>
+        <p class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer"><button class="button" type="button" data-close="edit">Cancel</button><button class="button button-main" type="submit">Save copy and edit</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="message-dialog" class="task-dialog short-dialog" aria-labelledby="message-title">
+    <form id="message-form">
+      <header class="dialog-header"><div><h2 id="message-title">Operation not completed</h2></div></header>
+      <div class="dialog-body"><p id="message-text" class="body-message"></p></div>
+      <footer class="dialog-footer"><button class="button button-main" type="submit">OK</button></footer>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -2,10 +2,8 @@
 """Compact, local-only file workspace for the desktop workbench."""
 from __future__ import annotations
 
-import codecs
 import os
 import re
-import stat
 import subprocess
 import sys
 import tkinter as tk
@@ -13,125 +11,17 @@ from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 
 from zte_backup import MAX_CONFIG_SIZE
-from zte_files import safe_write
-
-# A bounded preview leaves full-sized XML available to an external text editor.
-PREVIEW_LIMIT = 2 * 1024 * 1024
-WEB_XML = 'webcfg_dbase.xml'
-EXPORT_FILES = {
-    WEB_XML: 'Decrypted WEB configuration',
-    'webcfg_creds.txt': 'Account and service credentials report',
-    'telnet_show2.txt': 'Internal device parameters (including GPON identity)',
-    'telnet_dbase.xml': 'Decrypted internal configuration database',
-    'telnet_creds.txt': 'Telnet connection details',
-}
+from zte_desktop_core import (
+    PREVIEW_LIMIT, WEB_XML, EXPORT_FILES, EXPORT_LABELS,
+    _regular_file, _bounded_read, _preview_text, _rebuildable_xml,
+    _describe_size, workspace_files,
+    preserve_xml_copy as _preserve_xml_copy,
+)
 
 
-EXPORT_LABELS = {
-    WEB_XML: 'WEB configuration',
-    'webcfg_creds.txt': 'Account credentials',
-    'telnet_show2.txt': 'Device parameters',
-    'telnet_dbase.xml': 'Internal database',
-    'telnet_creds.txt': 'Telnet details',
-}
-
-def _regular_file(path: Path) -> bool:
-    """Only use regular files directly inside the selected workspace."""
-    try:
-        return stat.S_ISREG(path.lstat().st_mode)
-    except OSError:
-        return False
-
-
-def _bounded_read(path: Path, limit: int) -> tuple[bytes, bool]:
-    """Read no more than limit + 1 bytes, refusing non-regular files and links."""
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError('Not a regular file')
-    flags = (os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0))
-    with os.fdopen(os.open(path, flags), 'rb') as stream:
-        after = os.fstat(stream.fileno())
-        if not stat.S_ISREG(after.st_mode) or not os.path.samestat(before, after):
-            raise ValueError('File changed while opening; refresh the workspace')
-        data = stream.read(limit + 1)
-    return data[:limit], len(data) > limit
-
-
-def _preview_text(data: bytes, xml: bool) -> str:
-    """Decode only for display; the source bytes are never rewritten."""
-    encoding = 'utf-8-sig'
-    for marker, candidate in ((codecs.BOM_UTF32_LE, 'utf-32'),
-                              (codecs.BOM_UTF32_BE, 'utf-32'),
-                              (codecs.BOM_UTF16_LE, 'utf-16'),
-                              (codecs.BOM_UTF16_BE, 'utf-16')):
-        if data.startswith(marker):
-            encoding = candidate
-            break
-    else:
-        if xml:
-            if data.startswith(b'\x00\x00\x00<'):
-                encoding = 'utf-32-be'
-            elif data.startswith(b'<\x00\x00\x00'):
-                encoding = 'utf-32-le'
-            elif data.startswith(b'\x00<'):
-                encoding = 'utf-16-be'
-            elif data.startswith(b'<\x00'):
-                encoding = 'utf-16-le'
-            else:
-                declaration = re.match(rb"(?:\xef\xbb\xbf)?\s*<\?xml\s+[^?]{0,300}?\bencoding\s*=\s*['\"]([A-Za-z0-9._-]+)['\"]", data)
-                if declaration:
-                    encoding = declaration.group(1).decode('ascii')
-    try:
-        return data.decode(encoding, 'replace')
-    except (LookupError, UnicodeError, TypeError):
-        return data.decode('utf-8-sig', 'replace')
-
-
+# Keep the size-limit override local to this renderer for compatibility.
 def preserve_xml_copy(source: Path, *, explicit_xml: bool = False) -> Path:
-    """Create a uniquely named, private, byte-exact copy before editing."""
-    if not _rebuildable_xml(source, explicit_xml=explicit_xml):
-        raise ValueError('Only WEB XML files can be edited here')
-    data, truncated = _bounded_read(source, MAX_CONFIG_SIZE)
-    if truncated:
-        raise ValueError('WEB XML exceeds the configuration size limit')
-    for n in range(1, 1000):
-        suffix = '' if n == 1 else f'-{n}'
-        copy = source.with_name(f'{source.stem}.original{suffix}.xml')
-        try:
-            safe_write(copy, data)
-            return copy
-        except FileExistsError:
-            continue
-    raise ValueError('Could not allocate a unique original XML copy')
-
-
-
-def _rebuildable_xml(path: Path, *, explicit_xml: bool = False) -> bool:
-    """The native Telnet database is not a WEB backup source."""
-    return (explicit_xml or path.suffix.casefold() == '.xml') and path.name.casefold() != 'telnet_dbase.xml'
-
-
-def _describe_size(path: Path) -> str:
-    size = path.lstat().st_size
-    if size < 1024:
-        return f'{size:,} bytes'
-    if size < 1024 * 1024:
-        return f'{size / 1024:,.1f} KiB'
-    return f'{size / (1024 * 1024):,.1f} MiB'
-
-
-def workspace_files(folder: Path, extra: Path | None = None) -> list[Path]:
-    """List known outputs plus the single explicitly opened local XML/CFG."""
-    if folder.is_symlink() or not folder.is_dir():
-        return []
-    found = [folder / name for name in EXPORT_FILES if _regular_file(folder / name)]
-    found.extend(path for path in sorted(folder.glob('*_repacked.cfg'), key=lambda p: p.name.casefold())
-                 if _regular_file(path))
-    if extra and extra.parent == folder and extra not in found and _regular_file(extra):
-        found.append(extra)
-    return found
-
+    return _preserve_xml_copy(source, explicit_xml=explicit_xml, limit=MAX_CONFIG_SIZE)
 
 def _set_enabled(widget: ttk.Widget, enabled: bool) -> None:
     widget.state(('!disabled',) if enabled else ('disabled',))
