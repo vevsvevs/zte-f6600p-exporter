@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.spec
+# Local router data and generated reports
+zte_export_*/
+*.cfg
+webcfg_*
+telnet_*
+db_user_cfg.xml

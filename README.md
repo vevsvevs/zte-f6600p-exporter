@@ -1,73 +1,103 @@
 # ZTE F6600P Configuration Exporter
 
-Export and inspect your router's configuration, decrypt a saved backup offline, or rebuild a WEB backup from edited XML. Export and restore of rebuilt WEB backups were tested on the **ZTE ZXHN F6600P with Vodafone Spain firmware V9.1.10P5N20 (V14)**. Compatibility with other firmware versions and router models may vary.
+Export the configuration of your ZTE ZXHN F6600P, open a saved backup offline, or rebuild a WEB backup after editing its XML. The WEB format was tested for export and restore on **Vodafone Spain firmware V9.1.10P5N20 (V14)**. Other firmware may differ.
 
 ## Getting started
 
-Download **`ZTE-F6600P-Export.exe`** for Windows x64 and open a terminal in the download folder. The executable runs without a Python installation. Windows SmartScreen may show a warning because the executable is unsigned. [Releases](../../releases/latest)
+On Windows x64, choose the desktop app **`ZTE-F6600P-GUI.exe`** or the console app **`ZTE-F6600P-Export.exe`**. Both run without Python. Windows may warn about unsigned applications.
 
-To run from source, use Python 3.11 or later.
+Find builds under [Actions](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/release.yml) or [Releases](../../releases). Older releases may contain only the original console app. To run this branch from source, see [Development](#development).
 
-```bash
-python -m pip install requests cryptography psutil
-python zte_f6600p_export.py
-```
+![The desktop app showing the WEB export form](docs/gui.png)
 
-For the Windows commands below, replace `.\ZTE-F6600P-Export.exe` with `python zte_f6600p_export.py` when running from source.
+Use the app only on equipment you own or administer. Keep the output in a private folder. Even without a separate report, the XML can contain passwords and subscriber information.
 
 ## Export from the router
 
-Connect to the router's local network and run the tool without arguments.
+Connect to a trusted local network. In the desktop app, select **Router**, fill in the form, choose a destination and click **Export configuration**. In the console, run the program without arguments.
 
 ```text
 .\ZTE-F6600P-Export.exe
 ```
 
-Enter the router's private IPv4 address and the web interface username and password printed on the router's label. Press Enter to accept `192.168.1.1` and `user` if they match your setup. The tool downloads and decrypts the WEB configuration, then tries to collect the internal configuration over Telnet. It uses an existing Telnet service if available and asks for its credentials. Otherwise, it attempts to open temporary Factory Telnet access.
+Enter the router’s private IPv4 address and the WEB username and password printed on the router label, or your current login if you changed them. The defaults are `192.168.1.1` and `user`. The router uses HTTP. The app rejects redirects and ignores system proxy settings.
 
-The tool prints the path to the new `zte_export_...` folder in the working directory.
+**Changes from the original console app**
 
-| File | Contents |
+- The export uses the account you enter. The app no longer signs in again using a password from the downloaded XML. The available settings depend on that account’s permissions.
+- To create a separate plain-text credentials report, select the checkbox or use `--report`.
+- Telnet runs only when requested in the console with `--telnet`. Ordinary WEB exports leave it untouched.
+
+```text
+.\ZTE-F6600P-Export.exe --report
+.\ZTE-F6600P-Export.exe --telnet --report
+```
+
+The app creates a new `zte_export_...` folder. Console exports go into the current directory unless you specify an existing folder with `-o`.
+
+| File | When it is saved |
 | --- | --- |
-| `webcfg_dbase.xml` | Decrypted WEB configuration. Use this XML as the starting point for rebuilding a WEB backup. |
-| `webcfg_creds.txt` | Readable credentials report, which can include administrator, Wi-Fi, PPPoE, and SIP details. |
-| `telnet_show2.txt` | Output of `setmac show2`, which lists internal device parameters such as `VENDORID`, `GPONSN`, `GPONPWD`, and `MAC1`. |
-| `telnet_dbase.xml` | Decrypted configuration database read over Telnet. It normally contains the same configuration as `webcfg_dbase.xml`, with a minor difference in a table header. |
-| `telnet_creds.txt` | Connection details the tool can save if you keep Telnet open or the close request fails. |
+| `webcfg_dbase.xml` | On a successful WEB export or offline WEB decryption. Use this file when rebuilding a backup. |
+| `webcfg_creds.txt` | When requested. Can include administrator, Wi-Fi, PPPoE and SIP details. |
+| `telnet_show2.txt` | After a successful `setmac show2` read. Lists internal parameters including `VENDORID`, `GPONSN`, `GPONPWD` and `MAC1`. |
+| `telnet_dbase.xml` | After reading and decrypting the internal database or opening a native Type 6 file. It normally matches the WEB configuration apart from a minor table header difference. |
 
-If Telnet collection fails, you can still use the WEB files from a successful WEB export. By default, the tool requests closure of confirmed Telnet access. Check that access is disabled after you finish.
+### Optional Telnet collection
 
-## Decrypt an existing backup offline
+Telnet transmits data without transport encryption. When a service is already running, the console asks for its login and disconnects without changing the service. When the router refuses the connection, temporary access requires an administrator WEB login and a separate confirmation. A timeout does not trigger activation.
 
-Pass the file to the tool. This mode works without a router connection.
+The app requests closure of temporary access during cleanup, including after an interruption. Verify that access is disabled when you finish, especially if cleanup fails. The app no longer writes a separate Telnet login file. If collection fails, the WEB files remain available.
+
+## Open a backup offline
+
+In **Open backup**, select a WEB backup, enter the backup password and choose an output folder. The console detects the input format.
 
 ```text
 .\ZTE-F6600P-Export.exe .\configurationBackup.cfg
+.\ZTE-F6600P-Export.exe .\configurationBackup.cfg --report -o .\exports
 ```
 
-- **WEB backup**. Enter the backup password. The tool saves `webcfg_dbase.xml` and `webcfg_creds.txt` in a new `zte_export_...` folder.
-- **Native Type 6 database**. Pass the database file and enter the router's GPON serial and MAC1, if available from its Telnet readout. The tool saves the decrypted database as `telnet_dbase.xml` in a new export folder.
+For a **native Type 6 database**, use the console. Pass the file and enter the router’s GPON serial and MAC1 when prompted.
 
 ## Rebuild a WEB backup
 
-> **Warning.** Uploading a modified configuration can overwrite settings, interrupt Internet or voice service, or lock you out of the router. Before restoring, save a known-good backup and its password and make sure you have a recovery method. Restore at your own risk.
+> **Warning.** Restoring a modified configuration can interrupt Internet or voice service or lock you out. Save a known-good backup and its password and make sure you can recover access before restoring.
 
-Save a backup copy of `webcfg_dbase.xml` from the target router, then edit the original file in the export folder, keeping its XML encoding. Pass either the edited XML file or the export folder.
+1. Save a copy of the target router’s `webcfg_dbase.xml`. Edit the original in its export folder, keeping the XML encoding.
+2. Select **Rebuild backup** and choose the edited XML. In the console, pass either the XML file or its export folder.
+3. Choose a new backup password and confirm the GPON serial. The app suggests the serial from a nearby `telnet_show2.txt` when available. Otherwise, enter the full serial, for example `ZTEG12345678`.
 
 ```text
 .\ZTE-F6600P-Export.exe .\export-directory\webcfg_dbase.xml
 .\ZTE-F6600P-Export.exe .\export-directory
 ```
 
-Choose a password for the new backup, then enter the router's GPON serial. Press Enter to accept the serial suggested from `telnet_show2.txt` in the same folder, if available. Otherwise, enter the full serial, for example `ZTEG12345678`.
+The app checks the XML syntax and `DB` root, then reopens the generated backup in memory and compares the XML with your input before saving. It does not validate individual router settings. The default destination is a new `*_repacked.cfg` beside the XML. Choose a different folder or use `-o` to change it. Existing files are never overwritten.
 
-The tool checks XML syntax and saves a new `*_repacked.cfg` beside the XML. It refuses to overwrite an existing backup. To apply the file, use the router's WEB restore page and the password you chose during packing.
+To apply the backup, use the router’s WEB restore page and the password you chose.
 
-## Responsible use and affiliation
+## Development
 
-Use the tool only on equipment you own or have permission to administer. Keep decrypted exports, credentials reports, and Telnet files private. They can contain passwords and subscriber or device information.
+Use Python 3.11 or later and run these commands from the repository directory. The GUI dependencies include the console requirements.
 
-This is an independent, unofficial project. ZTE and Vodafone are unaffiliated with the project and provide no endorsement or support for it. Product and brand names are used to identify the router and firmware.
+```bash
+python -m pip install -r requirements-gui.txt
+python zte_gui.py
+```
+
+For the console alone, install `requirements.txt`. Replace `.\ZTE-F6600P-Export.exe` in the examples with `python zte_f6600p_export.py`.
+
+```bash
+python -m pip install -r requirements.txt
+python zte_f6600p_export.py --help
+python -m unittest discover -v
+```
+
+Tests use synthetic data and simulated router responses. GUI tests run offscreen when PyQt5 is installed. Console exit codes are `0` for success, `1` for a failed operation, `2` for a partial result or invalid command line, and `130` for interruption.
+
+## Affiliation
+
+This is an independent, unofficial project. ZTE and Vodafone are unaffiliated with the project and provide no endorsement or support. Product and brand names identify the router and firmware.
 
 ## Credits, AI disclosure, and license
 
