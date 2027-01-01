@@ -31,7 +31,7 @@ class WorkspaceTests(unittest.TestCase):
         self.xml = '<?xml version="1.0" encoding="UTF-16"?><DB><Tbl name="TEST"/></DB>\r\n'.encode('utf-16')
         self.source.write_bytes(self.xml)
         self.report = self.folder / 'webcfg_creds.txt'
-        self.report.write_text('=== Accounts ===\nSynthetic password: EXAMPLE\n\n=== GPON ===\nTest ID\n', encoding='utf-8')
+        self.report.write_bytes(b'=== Accounts ===\r\nSynthetic password: EXAMPLE\r\n\r\n=== GPON ===\r\nTest ID\r\n')
         self.window = viewer.ExportBrowser()
         self.addCleanup(self.window.close)
         self.window.show()
@@ -105,7 +105,9 @@ class WorkspaceTests(unittest.TestCase):
         self.select(self.report.name)
         with patch.object(viewer, 'PREVIEW_LIMIT', 20):
             self.window.reveal_button.click()
-        self.assertEqual(self.window.preview.toPlainText(), self.report.read_bytes()[:20].decode('utf-8'))
+        # Qt presents line endings uniformly; the byte limit applies before decoding.
+        expected = self.report.read_bytes()[:20].decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        self.assertEqual(self.window.preview.toPlainText(), expected)
         self.assertTrue(self.window._truncated)
         self.assertIn('limited', self.window.search_status.text())
         self.window.search.setText('never present')

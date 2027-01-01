@@ -74,8 +74,10 @@ class LocalWorkflowTests(unittest.TestCase):
 
     def test_web_report_restores_serial_hint_for_web_only_rebuild(self):
         report = self.folder / 'webcfg_creds.txt'
-        report.write_text(f'GPON Serial Number: {SERIAL}\n', encoding='utf-8')
-        self.assertEqual(serial_hint(self.folder), SERIAL)
+        for ending in ('\n', '\r\n'):
+            with self.subTest(ending=repr(ending)):
+                report.write_bytes(f'GPON Serial Number: {SERIAL}{ending}'.encode('utf-8'))
+                self.assertEqual(serial_hint(self.folder), SERIAL)
         # Do not mistake the report's generic base MAC for native MAC1.
         self.assertEqual(flow.native_identity_hint(self.folder), ('', ''))
 

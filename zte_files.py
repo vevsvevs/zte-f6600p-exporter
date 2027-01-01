@@ -118,7 +118,7 @@ def serial_hint(directory: Path) -> str:
     try:
         if not report.is_symlink():
             text = read_limited(report, 2_000_000).decode('utf-8-sig', 'replace')
-            match = re.search(r'(?im)^GPON Serial Number:[ \t]*([A-Za-z]{4}[0-9A-Fa-f]{8})[ \t]*$', text)
+            match = re.search(r'(?im)^GPON Serial Number:[ \t]*([A-Za-z]{4}[0-9A-Fa-f]{8})[ \t]*\r?$', text)
             if match:
                 return match.group(1).upper()
     except (OSError, ValueError):
