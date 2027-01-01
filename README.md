@@ -13,6 +13,10 @@ Export and inspect your router's configuration, decrypt a saved backup offline, 
 
 The modern desktop app uses a local HTML/CSS interface in the system Microsoft Edge WebView2 Runtime, rather than bundling Qt or an entire browser. The Windows x64 executable runs without a Python installation. It requires the [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) on Windows 10/11; if it is missing, install the runtime once. Download the [desktop workflow artifact](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/desktop.yml).
 
+![Modern workbench with synthetic configuration data](docs/gui.png)
+
+[Start screen](docs/gui-launcher.png) · [Connection dialog](docs/gui-connect.png). These screenshots are rendered from the actual local frontend in Chromium using the same Python bridge and synthetic configuration files.
+
 Start with the three source actions:
 
 - **Connect to router** — enter the WEB username and password printed on the router label (or the administrator login). The default complete export follows the same automatic administrator and Telnet workflow as the console, after confirming you have permission to administer the device. You can choose WEB-only, report generation, output folder and whether to leave Telnet enabled.
