@@ -147,7 +147,15 @@ def run(page, directory, platform, bridge, log_preview):
     expect(router.locator('[name=host]')).to_have_value('192.168.1.1')
     expect(router.locator('[name=scope][value=full]')).to_be_checked()
     expect(router.locator('[name=report]')).to_be_checked()
+    # Native title bar lowers the available WebView viewport. The default router
+    # form must still fit, without the advanced options row disappearing under
+    # the fixed submit/cancel footer.
+    page.set_viewport_size({'width': START_SIZE[0] - 16, 'height': START_SIZE[1] - 40})
+    advanced = router.locator('#advanced-options summary')
+    expect(advanced).to_be_visible()
+    assert advanced.evaluate('element => element.getBoundingClientRect().bottom <= element.closest(".dialog-body").getBoundingClientRect().bottom'), 'Default router form has clipped options'
     capture(page, 'connect', directory, log_preview)
+    page.set_viewport_size({'width': START_SIZE[0], 'height': START_SIZE[1]})
     router.locator('[name=scope][value=web]').check()
     expect(router.locator('[name=scope][value=web]')).to_be_checked()
     router.locator('[name=password]').fill('synthetic-unsubmitted-password')

@@ -511,6 +511,26 @@ input:focus-visible, select:focus-visible { outline-offset: 1px; }
 .body-message.muted { color: var(--secondary); font-size: 12px; }
 .dialog-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 11px 19px; border-top: 1px solid var(--line); background: #fcfdff; flex: 0 0 auto; }
 
+/* Keep the default router form fully visible in a short desktop window.
+   Expanded advanced options, validation errors and very small windows still scroll. */
+@media (max-height: 520px) {
+  .task-dialog { max-height: calc(100vh - 16px); }
+  .task-dialog form { max-height: calc(100vh - 18px); }
+  .dialog-header { padding: 10px 18px 8px; }
+  .dialog-body { padding: 10px 18px; }
+  .form-grid { gap: 7px 12px; }
+  .field { gap: 3px; }
+  .field input { min-height: 31px; padding: 5px 8px; }
+  .path-picker .button { min-height: 31px; }
+  .scope-field { margin-top: 8px; }
+  .scope-field legend { padding-bottom: 4px; }
+  .scope-options label > span { padding: 6px 9px 6px 31px; }
+  .scope-options input { top: 9px; }
+  .scope-hint { margin-top: 5px; }
+  .checks { margin-top: 7px; gap: 4px; }
+  .dialog-footer { padding: 8px 18px; }
+}
+
 @media (max-width: 720px) {
   .app-header { padding-inline: 16px; }
   .home { padding-inline: 23px; }
