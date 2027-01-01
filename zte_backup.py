@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""ZTE F6600P WEB containers and the shared Type-0 XML payload."""
+"""ZTE F6600P WEB containers, native databases and the shared XML payload."""
 
 from __future__ import annotations
 
@@ -150,6 +150,39 @@ def decrypt_backup(blob: bytes, backup_password: str) -> bytes:
         raise ValueError('Unexpected ciphertext layout')
     dec = web_backup_cipher(backup_password).decryptor()
     inner = (dec.update(data[offset:offset + cipherlen]) + dec.finalize())[:origlen]
+    return unpack_zte_chunks(inner)
+
+
+def decrypt_native(blob: bytes, serial: str, mac: str) -> bytes:
+    """Decrypt the native Type 6 DB using its own serial and MAC1.
+
+    The native database uses the same inner container as the WEB backup, but
+    has different encryption key material and no WEB wrapper. Keep the same
+    parser, size and checksum checks for both formats.
+    """
+    offset = _HEADER.size + _BLOCK.size
+    if not offset + 16 <= len(blob) <= MAX_BACKUP_SIZE:
+        raise ValueError('Unexpected native database size')
+    if _HEADER.unpack_from(blob)[:2] != (PAYLOAD_MAGIC, 6):
+        raise ValueError('Internal file is not a raw Type 6 ZTE database')
+    origlen, cipherlen, following = _BLOCK.unpack_from(blob, _HEADER.size)
+    if (following or cipherlen % 16 or cipherlen != len(blob) - offset
+            or not offset <= origlen <= cipherlen):
+        raise ValueError('Unexpected native ciphertext layout')
+
+    serial = serial.strip().upper()
+    if re.fullmatch(r'[A-Z]{4}[0-9A-F]{8}', serial):
+        serial = serial[4:]
+    if not re.fullmatch(r'[0-9A-F]{8}', serial):
+        raise ValueError('Enter the GPON serial or its eight hexadecimal digits')
+    mac_text = mac.strip().replace(':', '').replace('-', '')
+    if not re.fullmatch(r'[0-9A-Fa-f]{12}', mac_text):
+        raise ValueError('Enter the six-byte router MAC1 address')
+    material = serial + bytes.fromhex(mac_text)[::-1].hex()
+    key = hashlib.sha256(material.encode('ascii')).digest()
+    iv = hashlib.sha256(ZTE_IV).digest()[:16]
+    decoder = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    inner = (decoder.update(blob[offset:]) + decoder.finalize())[:origlen]
     return unpack_zte_chunks(inner)
 
 

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import os
+import struct
+import time
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest.mock import patch
 
 if find_spec('PyQt5'):
     import zte_gui as gui
+    from PyQt5.QtTest import QTest
 else:
     gui = None
 
@@ -24,86 +27,216 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).absolute()
         self.window = gui.Window()
-        self.addCleanup(self.window.close)
+        self.addCleanup(self.close_window)
         self.window.show()
         self.app.processEvents()
 
-    def test_switching_pages_clears_sensitive_fields(self):
-        w = self.window
-        self.assertTrue(w.network.isVisible())
-        self.assertEqual(w.password.echoMode(), gui.QLineEdit.Password)
-        w.password.setText('router')
-        w.report.setChecked(True)
-        w.tabs.button(gui.ROUTER).click()
-        self.assertEqual(w.password.text(), 'router')
-        self.assertTrue(w.report.isChecked())
-        w.tabs.button(gui.REBUILD).click()
-        self.assertFalse(w.network.isVisible())
-        self.assertTrue(w.serial.isVisible() and w.confirm.isVisible())
-        self.assertEqual(w.password.text(), '')
-        w.password.setText('backup')
-        w.confirm.setText('backup')
-        w.tabs.button(gui.OPEN).click()
-        self.assertTrue(w.source.isVisible())
-        self.assertFalse(w.confirm.isVisible())
-        self.assertFalse(w.report.isChecked())
-        self.assertEqual((w.password.text(), w.confirm.text()), ('', ''))
+    def close_window(self):
+        if self.window.worker:
+            self.window.worker.request_cancel()
+            self.wait_job()
+        self.window.close()
+        self.app.processEvents()
 
-    def test_web_action_is_independent_of_the_console(self):
-        w = self.window
-        self.assertIn('WEB', w.heading.text())
-        w.password.setText('example')
-        w.dest.setText(str(self.folder))
-        with patch.object(gui, 'export_web', return_value=gui.Result(self.folder)) as web:
-            w.action.click()
-            self.assertTrue(w.worker.wait(5000))
+    def wait_until(self, predicate, timeout_ms=5000):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
             self.app.processEvents()
+            if predicate():
+                return
+            QTest.qWait(10)
+        self.fail('Timed out waiting for GUI condition')
+
+    def wait_job(self):
+        self.wait_until(lambda: self.window.worker is None)
+
+    def inspect(self, source):
+        self.window.set_source(source)
+        self.wait_job()
+        self.assertIsNotNone(self.window.file_info, self.window.status.text())
+
+    def test_scope_and_navigation_clear_sensitive_fields(self):
+        w = self.window
+        self.assertTrue(w.account.isChecked())
+        self.assertEqual(w.router_password.echoMode(), gui.QLineEdit.Password)
+        self.assertFalse(w.keep_telnet.isVisible())
+        self.assertFalse(w.router_report.isChecked())
+        w.user.setText('example-user')
+        w.router_password.setText('example-password')
+        w.full.click()
+        self.assertEqual(w.user.text(), 'admin')
+        self.assertTrue(w.user.isReadOnly())
+        self.assertEqual(w.router_password.text(), '')
+        self.assertTrue(w.keep_telnet.isVisible())
+        self.assertFalse(w.keep_telnet.isChecked())
+        self.assertFalse(w.authorized.isChecked())
+        w.router_password.setText('admin-password')
+        w.account.click()
+        self.assertEqual(w.user.text(), 'example-user')
+        self.assertEqual(w.router_password.text(), '')
+        w.router_password.setText('another-password')
+        w.tabs.button(gui.FILES).click()
+        self.assertEqual(w.router_password.text(), '')
+        self.assertFalse(w.local_form.isVisible())
+        w.file_password.setText('file-password')
+        w.tabs.button(gui.ROUTER).click()
+        self.assertEqual(w.file_password.text(), '')
+
+    def test_web_action_defaults_to_supplied_account_and_opens_workspace(self):
+        w = self.window
+        w.router_password.setText('example')
+        w.router_dest.setText(str(self.folder))
+        with patch.object(gui, 'export_router', return_value=gui.Result(self.folder)) as web:
+            w.action.click()
+            self.assertEqual(w.router_password.text(), '')
+            self.wait_job()
             web.assert_called_once()
-        self.assertEqual(w.password.text(), '')
-        self.assertEqual(w.folder, self.folder)
+            args, kw = web.call_args
+            self.assertEqual(args, ('192.168.1.1', 'user', 'example', self.folder))
+            self.assertFalse(kw['full'])
+            self.assertFalse(kw['report'])
+            self.assertFalse(kw['keep_telnet'])
+        self.assertEqual(w.page, gui.WORKSPACE)
+        self.assertEqual(w.workspace_path, self.folder)
+        self.assertEqual(w.status.objectName(), 'success')
+        self.assertNotIn('example', w.log.toPlainText())
+
+    def test_complete_export_requires_explicit_confirmation(self):
+        w = self.window
+        w.full.click()
+        w.router_password.setText('example')
+        w.router_dest.setText(str(self.folder))
+        with patch.object(gui, 'export_router', return_value=gui.Result(self.folder)) as web:
+            w.action.click()
+            self.assertIsNone(w.worker)
+            web.assert_not_called()
+            self.assertIn('Confirm', w.status.text())
+            w.authorized.click()
+            w.keep_telnet.click()
+            w.router_report.click()
+            w.action.click()
+            self.wait_job()
+            args, kw = web.call_args
+            self.assertEqual(args[1:3], ('admin', 'example'))
+            self.assertTrue(kw['full'])
+            self.assertTrue(kw['report'])
+            self.assertTrue(kw['keep_telnet'])
         self.assertEqual(w.status.objectName(), 'success')
 
-    def test_mismatched_passwords_do_not_start_a_job(self):
+    def test_existing_telnet_credentials_are_requested_on_main_thread(self):
         w = self.window
-        w.tabs.button(gui.REBUILD).click()
-        w.source.setText(str(self.folder))
-        w.dest.setText(str(self.folder))
-        w.password.setText('first')
-        w.confirm.setText('second')
-        w.action.click()
-        self.assertIsNone(w.worker)
-        self.assertIn('do not match', w.status.text())
-        self.assertEqual(list(self.folder.iterdir()), [])
+        w.full.click()
+        w.authorized.click()
+        w.router_password.setText('administrator')
+        w.router_dest.setText(str(self.folder))
+        answers = []
 
-    def run_job(self, page, source):
+        def export(*args, **kwargs):
+            answers.append(kwargs['ask_telnet']())
+            return gui.Result(self.folder)
+
+        with patch.object(gui, 'export_router', side_effect=export):
+            w.action.click()
+            self.wait_until(lambda: w.telnet_dialog is not None)
+            modal = w.telnet_dialog
+            self.assertEqual(modal.password.echoMode(), gui.QLineEdit.Password)
+            modal.username.setText('existing-user')
+            modal.password.setText('existing-password')
+            modal.buttons.button(gui.QDialogButtonBox.Ok).click()
+            self.wait_job()
+        self.assertEqual(answers, [('existing-user', 'existing-password')])
+        self.assertNotIn('existing-password', w.log.toPlainText())
+        self.assertIsNone(w.telnet_dialog)
+
+    def test_router_cancel_waits_for_cleanup_and_keeps_partial_workspace(self):
         w = self.window
-        w.tabs.button(page).click()
-        w.source.setText(str(source))
-        w.dest.setText(str(self.folder))
-        w.password.setText('example')
-        if page == gui.REBUILD:
-            w.serial.setText('ZTEG12345678')
-            w.confirm.setText('example')
-        w.action.click()
-        self.assertFalse(w.action.isEnabled(), w.status.text())
-        self.assertEqual((w.password.text(), w.confirm.text()), ('', ''))
-        self.assertTrue(w.worker.wait(5000), 'Timed out processing a local file')
-        self.app.processEvents()
-        self.assertTrue(w.action.isEnabled())
-        self.assertEqual(w.status.objectName(), 'success', w.status.text())
-        self.assertTrue(w.browse_result.isVisible())
-        return w.folder
+        w.router_password.setText('example')
+        w.router_dest.setText(str(self.folder))
 
-    def test_rebuild_then_open_offline(self):
+        def export(*args, **kwargs):
+            end = time.monotonic() + 3
+            while not kwargs['cancelled']() and time.monotonic() < end:
+                time.sleep(0.01)
+            return gui.Result(self.folder, 'WEB saved; Telnet interrupted.')
+
+        with patch.object(gui, 'export_router', side_effect=export):
+            w.action.click()
+            self.assertTrue(w.cancel.isVisible())
+            self.assertIsNotNone(w.worker)
+            w.cancel.click()
+            self.wait_job()
+        self.assertEqual(w.page, gui.WORKSPACE)
+        self.assertEqual(w.status.objectName(), 'warning')
+        self.assertIn('Telnet interrupted', w.status.text())
+
+    def test_invalid_input_is_reported_without_requesting_password(self):
+        source = self.folder / 'example.bin'
+        source.write_bytes(b'Not a backup')
+        self.window.set_source(source)
+        self.wait_job()
+        self.assertIsNone(self.window.file_info)
+        self.assertFalse(self.window.local_form.isVisible())
+        self.assertEqual(self.window.status.objectName(), 'error')
+
+    def test_native_input_only_requests_device_identity(self):
+        w = self.window
+        native = self.folder / 'internal.bin'
+        native.write_bytes(struct.pack('>II', 0x01020304, 6) + bytes(80))
+        self.inspect(native)
+        self.assertEqual(w.file_info.kind, 'native')
+        self.assertTrue(w.serial.isVisible())
+        self.assertTrue(w.mac.isVisible())
+        self.assertFalse(w.file_password.isVisible())
+        self.assertFalse(w.file_report.isVisible())
+        w.serial.setText('ZTEG11223344')
+        w.mac.setText('11:22:33:44:55:66')
+        w.file_dest.setText(str(self.folder))
+        with patch.object(gui, 'open_backup', return_value=gui.Result(self.folder)) as open_:
+            w.action.click()
+            self.wait_job()
+            args, kw = open_.call_args
+            self.assertEqual(args, (native, '', self.folder))
+            self.assertEqual(kw['serial'], 'ZTEG11223344')
+            self.assertEqual(kw['mac'], '11:22:33:44:55:66')
+        self.assertEqual(w.page, gui.WORKSPACE)
+
+    def test_rebuild_then_open_offline_in_one_local_file_view(self):
+        w = self.window
         source = self.folder / 'webcfg_dbase.xml'
         xml = b'<DB><Tbl name="Example"/></DB>\r\n'
         source.write_bytes(xml)
-        with patch.object(gui, 'export_web') as network:
-            output = self.run_job(gui.REBUILD, source)
-            backup = output / 'webcfg_dbase_repacked.cfg'
+        self.inspect(source)
+        self.assertEqual(w.file_info.kind, 'xml')
+        self.assertTrue(w.confirm.isVisible())
+        self.assertEqual(w.file_dest.text(), str(self.folder))
+        w.file_password.setText('example')
+        w.confirm.setText('wrong')
+        w.serial.setText('ZTEG12345678')
+        w.action.click()
+        self.assertIsNone(w.worker)
+        self.assertIn('do not match', w.status.text())
+        w.confirm.setText('example')
+        with patch.object(gui, 'export_router') as network:
+            w.action.click()
+            self.wait_job()
+            self.assertEqual(w.status.objectName(), 'success', w.status.text())
+            self.assertEqual(w.page, gui.WORKSPACE)
+            backup = self.folder / 'webcfg_dbase_repacked.cfg'
             self.assertTrue(backup.is_file())
-            extracted = self.run_job(gui.OPEN, backup)
+            self.assertEqual(w.workspace_path, backup)
+            self.inspect(backup)
+            self.assertEqual(w.file_info.kind, 'web')
+            self.assertFalse(w.confirm.isVisible())
+            self.assertFalse(w.serial.isVisible())
+            w.file_password.setText('example')
+            w.file_dest.setText(str(self.folder))
+            w.action.click()
+            self.wait_job()
             network.assert_not_called()
+        self.assertEqual(w.status.objectName(), 'success', w.status.text())
+        self.assertEqual(w.page, gui.WORKSPACE)
+        extracted = w.workspace_path
         self.assertNotEqual(extracted, source.parent)
         self.assertEqual(list(extracted.iterdir()), [extracted / source.name])
         self.assertEqual((extracted / source.name).read_bytes(), xml)
+        self.assertEqual(source.read_bytes(), xml)

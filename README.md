@@ -6,10 +6,10 @@ Export and inspect your router's configuration, decrypt a saved backup offline, 
 
 | Application | Scope |
 | --- | --- |
-| **Configuration Exporter** · console | The original full export workflow, including Telnet, reports, and native Type 6 databases. |
-| **WEB Backup Tools** · desktop | WEB settings for the account you enter, plus local WEB backup and XML operations. |
+| **Configuration Exporter** · desktop | Guided router export, local backup extraction/rebuilding, and a workspace for inspecting previous exports. |
+| **Configuration Exporter** · console | The unchanged original command-line workflow, including the original account handling and full export. |
 
-## Getting started
+## Console: getting started
 
 Download **`ZTE-F6600P-Export.exe`** for Windows x64 and open a terminal in the download folder. The executable runs without a Python installation. Windows SmartScreen may show a warning because the executable is unsigned. [Releases](../../releases/latest)
 
@@ -22,7 +22,7 @@ python zte_f6600p_export.py
 
 For the Windows commands below, replace `.\ZTE-F6600P-Export.exe` with `python zte_f6600p_export.py` when running from source.
 
-## Export from the router
+## Console: export from the router
 
 Connect to the router's local network and run the tool without arguments.
 
@@ -44,7 +44,7 @@ The tool prints the path to the new `zte_export_...` folder in the working direc
 
 If Telnet collection fails, you can still use the WEB files from a successful WEB export. By default, the tool requests closure of confirmed Telnet access. Check that access is disabled after you finish.
 
-## Decrypt an existing backup offline
+## Console: decrypt an existing backup offline
 
 Pass the file to the tool. This mode works without a router connection.
 
@@ -55,7 +55,7 @@ Pass the file to the tool. This mode works without a router connection.
 - **WEB backup**. Enter the backup password. The tool saves `webcfg_dbase.xml` and `webcfg_creds.txt` in a new `zte_export_...` folder.
 - **Native Type 6 database**. Pass the database file and enter the router's GPON serial and MAC1, if available from its Telnet readout. The tool saves the decrypted database as `telnet_dbase.xml` in a new export folder.
 
-## Rebuild a WEB backup
+## Console: rebuild a WEB backup
 
 > **Warning.** Uploading a modified configuration can overwrite settings, interrupt Internet or voice service, or lock you out of the router. Before restoring, save a known-good backup and its password and make sure you have a recovery method. Restore at your own risk.
 
@@ -70,24 +70,37 @@ Choose a password for the new backup, then enter the router's GPON serial. Press
 
 The tool checks XML syntax and saves a new `*_repacked.cfg` beside the XML. It refuses to overwrite an existing backup. To apply the file, use the router's WEB restore page and the password you chose during packing.
 
-## WEB Backup Tools (optional desktop app)
+## Desktop application
 
-The separate desktop app works with WEB backups. It uses only the WEB account you supply and does not connect over Telnet. The credentials report checkbox affects the desktop app only.
-
-![WEB Backup Tools showing the WEB export form](docs/gui.png)
-
-- **WEB export** downloads the settings available to your WEB account into a new folder.
-- **Open backup** extracts an existing WEB backup offline.
-- **Rebuild backup** checks the XML structure and verifies the generated backup in memory before saving a new file.
-
-Download the Windows desktop build from the [desktop workflow](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/desktop.yml) or launch the GUI from the project directory.
+The desktop app is built around three workflows rather than console prompts. Download the Windows x64 artifact from the [desktop workflow](https://github.com/vevsvevs/zte-f6600p-exporter/actions/workflows/desktop.yml) for this branch, or run from source:
 
 ```bash
 python -m pip install -r requirements-gui.txt
 python zte_gui.py
 ```
 
-Run the offline test suite with `python -m unittest discover -v`. It checks command dispatch, WEB backup compatibility between the two applications, and desktop behavior with synthetic data. The tests do not connect to a router.
+![Desktop router export screen with no credentials entered](docs/gui.png)
+
+### Router export
+
+Connect to your router's local network. Choose the output folder (each export gets a new directory), then choose the scope:
+
+- **WEB export** uses the WEB account you supply, including the username and password printed on the router's label. It does not open Telnet.
+- **Full export** uses administrator WEB credentials you explicitly provide. It exports the administrator configuration and attempts to collect the internal device parameters and database using the original Telnet protocol. The desktop app does not automatically reuse passwords from a decrypted configuration. Use the WEB export with the optional credentials report first if you only have the credentials from the label.
+
+You can choose whether to save the credentials report. For a full export, the default is to request closure of confirmed Telnet access; you can explicitly keep it available instead. The app asks for existing Telnet credentials if needed. The close result indicates whether the request was accepted, not whether the listener has been independently verified as closed. If Telnet collection is unsuccessful, the successful WEB export remains available.
+
+### Local files
+
+Choose a saved backup, native Type 6 database or edited WEB XML. The app detects the format and displays only the required fields. WEB backups need their backup password; native databases need the GPON serial and the device's MAC1. Both can be extracted without connecting to a router. Edited WEB XML is packed with the new backup password and target GPON serial, suggested from an adjacent `telnet_show2.txt` or WEB report when available. It is validated and the generated backup is decrypted again to check it before saving. Existing backups are not overwritten.
+
+### Workspace
+
+Inspect the output of the last operation or open an existing export folder. Select a configuration or report file to inspect its contents; these may disclose credentials or device identifiers, so contents are not displayed until requested. Search and copy the information you need. For XML changes, preserve a backup copy, edit the original outside the app, then start a rebuild from the workspace. The resulting `.cfg` can be restored using the router's own WEB restore page; the desktop app never uploads a configuration or reboots the router.
+
+The desktop operations are independent of the original console prompts. The app performs network and file-processing work in a background worker; a partial export and any cleanup warnings remain accessible. The desktop app keeps the existing output filenames and container formats, and the original console application and release workflow are unchanged.
+
+See [desktop architecture](docs/desktop-architecture.md) for the module boundaries and workflow design. Run the offline test suite with `python -m unittest discover -v` after installing the GUI requirements. The tests use synthetic files and mocked router operations; they never connect to a real router. The desktop workflow runs the tests on Linux and Windows and builds a standalone Windows GUI executable.
 
 ## Responsible use and affiliation
 

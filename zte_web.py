@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 from urllib3.filepost import encode_multipart_formdata
 
 from zte_backup import MAGIC, MAX_BACKUP_SIZE, decrypt_backup, parse_xml
-from zte_files import Result, save_web
+from zte_files import CancelledError, Result, ensure_active, save_web
 from zte_http import RouterSession, private_ipv4
 
 TIMEOUT = (5, 25)
@@ -85,7 +85,7 @@ class Router:
             raise ValueError('Malformed WEB session token')
         return token
 
-    def login(self, username: str, password: str) -> None:
+    def login(self, username: str, password: str) -> str | None:
         self.get()
         entry = self.base + self.profile['login_entry']
         session = self._login_data(self.s.get(entry, timeout=TIMEOUT)).get('sess_token')
@@ -106,6 +106,10 @@ class Router:
             self.tmp_token = self.token_from_page(self.home_html)
         except (ValueError, requests.RequestException) as exc:
             raise ValueError('Cannot read the WEB session token. Check open sessions.') from exc
+        # A full administrator workflow checks the role reported by the
+        # authenticated session, not merely the username typed into the UI.
+        match = re.search(r'\bcurRight\s*=\s*["\'](\d+)["\']', self.home_html)
+        return match.group(1) if match else None
 
     def _public_key(self):
         m = re.search(r'function\s+asyEncode\(srcStr\).*?\bvar\s+pubKey\s*=\s*("(?:\\.|[^"\\])*")',
@@ -216,25 +220,41 @@ def _read_status(router: Router) -> dict[str, str]:
 
 
 def export_web(address: str, username: str, password: str, parent: Path,
-               report: bool = False) -> Result:
+               report: bool = False, *, require_admin: bool = False,
+               progress=lambda _: None, cancelled=lambda: False) -> Result:
     """Download only the current account's backup. Never reuse secrets from the XML."""
     if not username.strip() or not password:
         raise ValueError('Enter your WEB username and password')
     if not parent.is_dir():
         raise ValueError('Choose an existing output folder')
+    ensure_active(cancelled)
+    progress('Connecting to the WEB interface…')
     session = Router(address)
     logged_out = True
     warning = 'WEB logout was not acknowledged. Check open sessions.'
     try:
         try:
-            session.login(username.strip(), password)
+            role = session.login(username.strip(), password)
+            if require_admin and role != '1':
+                raise ValueError('Full export requires a confirmed WEB administrator session')
+            ensure_active(cancelled)
             status = _read_status(session) if report else {}
             temporary = backup_password_new()
+            ensure_active(cancelled)
+            progress('Downloading WEB configuration…')
             blob = session.export_backup(temporary)
         finally:
             logged_out = session.logout()
+        ensure_active(cancelled)
+        progress('Decrypting and validating the WEB configuration…')
         xml = decrypt_backup(blob, temporary)
+        ensure_active(cancelled)
+        progress('Saving WEB files…')
         result = save_web(parent, xml, blob, report, status)
+    except CancelledError as exc:
+        if not logged_out:
+            raise CancelledError(f'{exc} {warning}') from exc
+        raise
     except (ValueError, OSError) as exc:
         if not logged_out:
             raise ValueError(f'{exc} {warning}') from exc
