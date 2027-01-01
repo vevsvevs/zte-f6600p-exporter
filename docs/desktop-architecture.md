@@ -1,6 +1,6 @@
 # Lightweight desktop workbench
 
-The app is a configuration workbench, not a series of console prompts. The same workspace stays visible while users change the source or perform a contextual operation. Tkinter/ttk is supplied with Python; the Windows package does not need Qt or a separately installed Python interpreter.
+The app is a configuration workbench, not a series of console prompts. The initial compact launcher grows into a file workspace only when a configuration is available. The same workspace stays visible while users change the source or perform a contextual operation. Tkinter/ttk is supplied with Python; the Windows package does not need Qt or a separately installed Python interpreter.
 
 ## Source-oriented workflow
 

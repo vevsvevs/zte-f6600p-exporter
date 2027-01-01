@@ -267,7 +267,7 @@ class _TaskDialog(tk.Toplevel):
 class RouterDialog(_TaskDialog):
     def __init__(self, master, initial_dir: Path, *, host='192.168.1.1', username='user'):
         super().__init__(master, 'Connect to router', 'Export configuration')
-        self.description('Enter the WEB credentials on the router label, or your administrator credentials.')
+        self.description('Use the WEB login on the router label, or your administrator login.')
         self.host = self.entry('Router IPv4', host)
         self.username = self.entry('WEB username', username)
         self.password = self.entry('WEB password', secret=True)

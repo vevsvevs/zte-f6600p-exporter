@@ -18,13 +18,13 @@ python -m pip install -r requirements-gui.txt
 python zte_gui.py
 ```
 
-Start with the three source actions:
+The launcher starts at 560×280 and expands into a 790×548 workspace when a configuration is opened. Start with the three source actions:
 
 - **Connect to router** — enter the WEB login printed on the router label (or the administrator login). The default complete export follows the same automatic administrator and Telnet workflow as the console, after confirming you have permission to administer the device. You can choose WEB-only, report generation, output folder and whether to leave Telnet enabled.
 - **Open file** — select an encrypted WEB backup, native Type 6 database or XML. The format is detected; encrypted files prompt only for the required password or device identity. XML opens directly in the workspace.
 - **Open folder** — return to an existing export without connecting to a router again.
 
-The workspace shows actual files, with read-only text preview, search and report navigation. Files may contain sensitive data; reveal the contents when you want to inspect them. Open the export folder in the file manager, or edit and rebuild the selected WEB XML directly from its context actions. Before launching the editor, the application creates a byte-exact copy and edits the original. A rebuilt backup is checked and saved as a new `.cfg`, not uploaded to the router. Restore using the router's own WEB interface.
+Results have descriptive names and show the actual file name, with read-only text preview, search and report navigation. Files may contain sensitive data; reveal the contents when you want to inspect them. Open the export folder in the file manager, or edit and rebuild the selected WEB XML directly from its context actions. Before launching the editor, the application creates a byte-exact copy and edits the original. A rebuilt backup is checked and saved as a new `.cfg`, not uploaded to the router. Restore using the router's own WEB interface.
 
 The report is enabled by default for complete exports and optional in either scope. Telnet closure is requested by default; a successful close request is not independent confirmation that the port has closed. If administrator export or Telnet collection cannot complete, the available WEB export is preserved with a warning. A background operation shows its progress without blocking the window and is allowed to perform session cleanup when cancelled.
 

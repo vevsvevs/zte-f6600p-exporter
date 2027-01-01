@@ -133,7 +133,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def select(self, filename):
         for item in self.window.files.get_children():
-            if self.window.files.item(item, 'text') == filename:
+            if self.window._paths[item].name == filename:
                 self.window.files.selection_set(item)
                 self.root.update()
                 return
@@ -150,6 +150,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(viewer, '_bounded_read', wraps=viewer._bounded_read) as read:
             self.select(self.report.name)
             self.assertEqual(self.preview(), '')
+            self.assertEqual(w.files.item(w.files.selection()[0], 'text'), 'Account credentials')
             self.assertFalse(w.search_row.winfo_manager())
             read.assert_not_called()
             w.reveal_button.invoke()

@@ -27,6 +27,14 @@ EXPORT_FILES = {
 }
 
 
+EXPORT_LABELS = {
+    WEB_XML: 'WEB configuration',
+    'webcfg_creds.txt': 'Account credentials',
+    'telnet_show2.txt': 'Device parameters',
+    'telnet_dbase.xml': 'Internal database',
+    'telnet_creds.txt': 'Telnet details',
+}
+
 def _regular_file(path: Path) -> bool:
     """Only use regular files directly inside the selected workspace."""
     try:
@@ -169,7 +177,7 @@ class WorkspaceView(ttk.Frame):
         self.empty.rowconfigure(3, weight=1)
         ttk.Label(self.empty, text='No configuration open', font=self._title_font).grid(
             row=1, column=0, pady=(0, 7))
-        ttk.Label(self.empty, text='Connect to the router to export, or open a backup or XML file.',
+        ttk.Label(self.empty, text='Connect to a router or open a local configuration.',
                   foreground='#56616d', wraplength=480, justify='center').grid(row=2, column=0)
         self.empty.grid(row=0, column=0, sticky='nsew')
 
@@ -182,7 +190,7 @@ class WorkspaceView(ttk.Frame):
         self.folder_var = tk.StringVar(master=self)
         self.folder_entry = ttk.Entry(top, textvariable=self.folder_var, state='readonly')
         self.folder_entry.grid(row=0, column=0, sticky='ew', padx=(0, 6))
-        self.open_folder_button = ttk.Button(top, text='Open in Explorer', command=self.open_folder)
+        self.open_folder_button = ttk.Button(top, text='Open location', command=self.open_folder)
         self.open_folder_button.grid(row=0, column=1, padx=(0, 6))
         self.refresh_button = ttk.Button(top, text='Refresh', command=self.refresh)
         self.refresh_button.grid(row=0, column=2)
@@ -196,7 +204,7 @@ class WorkspaceView(ttk.Frame):
         left.grid(row=0, column=0, sticky='nsw')
         left.columnconfigure(0, weight=1)
         left.rowconfigure(1, weight=1)
-        ttk.Label(left, text='Files', font=self._heading_font).grid(
+        ttk.Label(left, text='Results', font=self._heading_font).grid(
             row=0, column=0, sticky='w', pady=(0, 5))
         self.files = ttk.Treeview(left, show='tree', selectmode='browse', height=7)
         self.files.column('#0', width=174, minwidth=125, stretch=False)
@@ -334,7 +342,7 @@ class WorkspaceView(ttk.Frame):
         for i, path in enumerate(paths):
             item = f'file{i}'
             self._paths[item] = path
-            self.files.insert('', 'end', iid=item, text=path.name)
+            self.files.insert('', 'end', iid=item, text=EXPORT_LABELS.get(path.name, path.name))
         selected = next((item for item, path in self._paths.items() if path == previous), None)
         if self._paths:
             selected = selected or next(iter(self._paths))

@@ -111,7 +111,7 @@ class WindowTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.folder = Path(temp.name).absolute()
+        self.folder = Path(temp.name).resolve()
         try:
             self.window = gui.Window()
         except tk.TclError as exc:
@@ -158,7 +158,7 @@ class WindowTests(unittest.TestCase):
         w = self.window
         self.assertIsNone(w.workspace_path)
         self.assertFalse(w.activity_frame.winfo_ismapped())
-        self.assertEqual((w.winfo_width(), w.winfo_height()), (790, 548))
+        self.assertEqual((w.winfo_width(), w.winfo_height()), (560, 280))
         self.assertTrue(w.connect_button.winfo_ismapped())
         with patch.object(gui, 'router_dialog', return_value=None), patch.object(gui, 'export_router') as export:
             w.connect_button.invoke()
@@ -310,6 +310,8 @@ class WindowTests(unittest.TestCase):
             unpack.assert_not_called()
             self.assertEqual(w.workspace.current_path, source)
             self.assertEqual(w.workspace_path, source)
+            self.assertGreaterEqual(w.winfo_width(), 790)
+            self.assertGreaterEqual(w.winfo_height(), 548)
             w.rebuild_from_workspace(source)
             self.wait_job()
             backup = self.folder / 'webcfg_dbase_repacked.cfg'

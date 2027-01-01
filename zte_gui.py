@@ -174,8 +174,8 @@ class Window(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('ZTE F6600P · Configuration workspace')
-        self.geometry('790x548')
-        self.minsize(690, 470)
+        self.geometry('560x280')
+        self.minsize(500, 240)
         configure_style(self)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.worker: Worker | None = None
@@ -185,7 +185,7 @@ class Window(tk.Tk):
         self._poll_id = None
         self.output_dir = Path.home()
         self.workspace_path: Path | None = None
-        self.status = tk.StringVar(value='Choose a router, backup file or existing export folder.')
+        self.status = tk.StringVar(value='Ready')
         self._activity = []
         self._activity_open = False
         self._build()
@@ -328,6 +328,12 @@ class Window(tk.Tk):
             self.workspace_path = None
             self._record('Could not open the selected location.')
             return False
+        if self.workspace_path is None:
+            # Keep the launcher small; allocate space only when there is data.
+            self.minsize(690, 470)
+            width = max(790, self.winfo_width())
+            height = max(548, self.winfo_height())
+            self.geometry(f'{width}x{height}')
         self.workspace_path = path
         self.set_status('Workspace ready.')
         return True

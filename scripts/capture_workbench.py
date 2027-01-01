@@ -62,7 +62,7 @@ def main():
         (folder / 'telnet_show2.txt').write_text('Synthetic device information\n', encoding='utf-8')
         (folder / 'telnet_dbase.xml').write_text('<DB/>\n', encoding='utf-8')
         root = Window()
-        root.geometry('790x548+100+100')
+        root.geometry('560x280+100+100')
         root.update()
         try:
             capture(root, 'empty', args.destination, args.log_preview)
