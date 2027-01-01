@@ -25,35 +25,24 @@ from zte_files import Result, save_web
 from zte_http import RouterSession, private_ipv4
 
 TIMEOUT = (5, 25)
-DEFAULT_PROFILE = 'vodafone_v14'
 
 
-# Adaptation point for other ZTE models and firmware versions.
-# Add another named profile here and select it with --profile.
-# The login/backup endpoints are HTTP paths relative to the router's address.
-# backup_page and wan_status are ZTE menu tags rather than HTTP paths.
-WEB_PROFILES = {
-    'vodafone_v14': {
-        'login_entry': '/?_type=loginData&_tag=login_entry',         # Login state and submission.
-        'login_token': '/?_type=loginData&_tag=login_token',         # Challenge/nonce for login.
-        'logout': '/?_type=loginData&_tag=logout_entry',             # End the WEB session.
-        'backup_page': 'usrCfgMgr',                                 # Backup page (menuView tag).
-        'prepare_backup': '/?_type=menuData&_tag=vdf_download_prevent_ctl.lua',  # Authorize export.
-        'download_backup': '/?_type=menuData&_tag=vdf_do_download_usercfg.lua',  # Download .cfg.
-        'wan_status': 'wan_internetstatus_lua.lua',                  # WAN status (menuData tag).
-        'factory_handshake': '/webFac',                             # Factory-mode authentication.
-        'factory_commands': '/webFacEntry',                         # Factory-mode commands.
-    },
+# WEB endpoints used by the desktop application on Vodafone Spain V14.
+WEB_PROFILE = {
+    'login_entry': '/?_type=loginData&_tag=login_entry',         # Login state and submission.
+    'login_token': '/?_type=loginData&_tag=login_token',         # Challenge/nonce for login.
+    'logout': '/?_type=loginData&_tag=logout_entry',             # End the WEB session.
+    'backup_page': 'usrCfgMgr',                                 # Backup page (menuView tag).
+    'prepare_backup': '/?_type=menuData&_tag=vdf_download_prevent_ctl.lua',  # Authorize export.
+    'download_backup': '/?_type=menuData&_tag=vdf_do_download_usercfg.lua',  # Download .cfg.
+    'wan_status': 'wan_internetstatus_lua.lua',                  # WAN status (menuData tag).
 }
 
 
 class Router:
-    def __init__(self, address: str, profile_name: str = DEFAULT_PROFILE):
-        if profile_name not in WEB_PROFILES:
-            raise ValueError(f'Unknown WEB profile: {profile_name}')
-
+    def __init__(self, address: str):
         self.base = f'http://{private_ipv4(address)}'
-        self.profile = WEB_PROFILES[profile_name]
+        self.profile = WEB_PROFILE
         self.s = RouterSession()
         self.s.headers['User-Agent'] = (
             'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125 Safari/537.36'
@@ -96,7 +85,7 @@ class Router:
             raise ValueError('Malformed WEB session token')
         return token
 
-    def login(self, username: str, password: str) -> str | None:
+    def login(self, username: str, password: str) -> None:
         self.get()
         entry = self.base + self.profile['login_entry']
         session = self._login_data(self.s.get(entry, timeout=TIMEOUT)).get('sess_token')
@@ -117,8 +106,6 @@ class Router:
             self.tmp_token = self.token_from_page(self.home_html)
         except (ValueError, requests.RequestException) as exc:
             raise ValueError('Cannot read the WEB session token. Check open sessions.') from exc
-        m = re.search(r'\bcurRight\s*=\s*["\'](\d+)["\']', self.home_html)
-        return m.group(1) if m else None
 
     def _public_key(self):
         m = re.search(r'function\s+asyEncode\(srcStr\).*?\bvar\s+pubKey\s*=\s*("(?:\\.|[^"\\])*")',
@@ -228,19 +215,19 @@ def _read_status(router: Router) -> dict[str, str]:
     return result
 
 
-def export_web(address: str, username: str, password: str, parent: Path, report: bool = False,
-               profile: str = DEFAULT_PROFILE) -> tuple[Result, bool]:
+def export_web(address: str, username: str, password: str, parent: Path,
+               report: bool = False) -> Result:
     """Download only the current account's backup. Never reuse secrets from the XML."""
     if not username.strip() or not password:
         raise ValueError('Enter your WEB username and password')
     if not parent.is_dir():
         raise ValueError('Choose an existing output folder')
-    session = Router(address, profile)
+    session = Router(address)
     logged_out = True
     warning = 'WEB logout was not acknowledged. Check open sessions.'
     try:
         try:
-            role = session.login(username.strip(), password)
+            session.login(username.strip(), password)
             status = _read_status(session) if report else {}
             temporary = backup_password_new()
             blob = session.export_backup(temporary)
@@ -254,4 +241,4 @@ def export_web(address: str, username: str, password: str, parent: Path, report:
         raise
     if not logged_out:
         result = Result(result.path, ' '.join(filter(None, (result.warning, warning))))
-    return result, role == '1'
+    return result

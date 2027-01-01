@@ -8,39 +8,263 @@ https://github.com/langit7/zte-modem-tools-gui (AGPL-3.0)
 https://github.com/langit7/zte_modem_tools
 """
 from __future__ import annotations
-
 import argparse
+import datetime
 import base64
-import getpass
+import codecs
 import hashlib
-import re
+import html
+import ipaddress
+import json
+import os
 import secrets
 import socket
+import re
 import struct
 import sys
 import time
-from contextlib import ExitStack
+import zlib
 from pathlib import Path
-
+from urllib.parse import quote
+from xml.etree import ElementTree as ET
 import requests
+import psutil
+from urllib3.filepost import encode_multipart_formdata
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding as rsa_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-from zte_files import (
-    SERIAL, Result, backup_path, decrypt_internal_config, read_input, rebuild,
-    safe_write, serial_hint, show2_value, unpack_native, unpack_web,
-)
-from zte_http import RouterSession, private_ipv4
-from zte_web import DEFAULT_PROFILE, WEB_PROFILES, export_web
+MAGIC = bytes.fromhex('999999994444444455555555aaaaaaaa')
+ZTE_IV = b'ZTE%FN$GponNJ025'
+PAYLOAD_MAGIC = 0x01020304
+SIG_MAGIC = 0x04030201
+MAX_CONFIG_SIZE = 32_000_000
+MAX_CONFIG_CHUNKS = 1024
+TIMEOUT = (5, 25)
+DEFAULT_PROFILE = 'vodafone_v14'
 
 
-def warn(message: str) -> None:
-    print(f'! {message}', file=sys.stderr, flush=True)
+# Adaptation point for other ZTE models and firmware versions.
+# Add another named profile here and select it with --profile.
+# The login/backup endpoints are HTTP paths relative to the router's address.
+# backup_page and wan_status are ZTE menu tags rather than HTTP paths.
+WEB_PROFILES = {
+    'vodafone_v14': {
+        'login_entry': '/?_type=loginData&_tag=login_entry',         # Login state and submission.
+        'login_token': '/?_type=loginData&_tag=login_token',         # Challenge/nonce for login.
+        'logout': '/?_type=loginData&_tag=logout_entry',             # End the WEB session.
+        'backup_page': 'usrCfgMgr',                                 # Backup page (menuView tag).
+        'prepare_backup': '/?_type=menuData&_tag=vdf_download_prevent_ctl.lua',  # Authorize export.
+        'download_backup': '/?_type=menuData&_tag=vdf_do_download_usercfg.lua',  # Download .cfg.
+        'wan_status': 'wan_internetstatus_lua.lua',                  # WAN status (menuData tag).
+        'factory_handshake': '/webFac',                             # Factory-mode authentication.
+        'factory_commands': '/webFacEntry',                         # Factory-mode commands.
+    },
+}
 
 
-def secret(prompt: str) -> str:
-    if sys.stdin.isatty():
-        return getpass.getpass(prompt)
-    return input(prompt)
+class Progress:
+    """Compact, readable progress updates without logging secrets."""
+
+    @staticmethod
+    def title(text: str) -> None:
+        print('\n' + '=' * 54, flush=True)
+        print('  ' + text, flush=True)
+        print('=' * 54, flush=True)
+
+    @staticmethod
+    def stage(number: int, title: str) -> None:
+        print(f'\n[{number}] {title}', flush=True)
+
+    @staticmethod
+    def action(text: str) -> None:
+        print(f'    - {text}', flush=True)
+
+    @staticmethod
+    def ok(text: str) -> None:
+        print(f'    + {text}', flush=True)
+
+    @staticmethod
+    def warn(text: str) -> None:
+        print(f'    ! {text}', file=sys.stderr, flush=True)
+
+    @staticmethod
+    def finish(out: Path, result: str = 'COMPLETE') -> None:
+        print('\n' + '-' * 54, flush=True)
+        print(f'  EXPORT {result}', flush=True)
+        print(f'  Files: {out}', flush=True)
+        print('-' * 54, flush=True)
+
+
+def safe_write(path: Path, contents: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(contents)
+    except (Exception, KeyboardInterrupt):
+        path.unlink(missing_ok=True)
+        raise
+
+
+def unpack_zte_chunks(inner: bytes, max_size: int = MAX_CONFIG_SIZE) -> bytes:
+    """Unpack the shared ZTE payload format and check CRC/length."""
+    if len(inner) < 72:
+        raise ValueError('Decrypted ZTE payload is too short')
+    header = struct.unpack_from('>15I', inner)
+    if header[:2] != (PAYLOAD_MAGIC, 0):
+        raise ValueError('Wrong key or unsupported ZTE encryption variant')
+    if header[2] > max_size:
+        raise ValueError('Decompressed configuration exceeds size limit')
+
+    pos, crc, output = 60, 0, bytearray()
+    for _ in range(MAX_CONFIG_CHUNKS):
+        if pos + 12 > len(inner):
+            raise ValueError('Truncated compressed ZTE chunk')
+        n_plain, n_z, cont = struct.unpack_from('>III', inner, pos)
+        pos += 12
+        if (n_plain > max_size - len(output) or n_z > len(inner) - pos):
+            raise ValueError('Invalid ZTE chunk length')
+        compressed = inner[pos:pos+n_z]
+        pos += n_z
+        try:
+            dec = zlib.decompressobj()
+            plain = dec.decompress(compressed, n_plain+1)
+            if dec.unconsumed_tail or not dec.eof or dec.unused_data:
+                raise ValueError('Invalid compressed chunk framing')
+            plain += dec.flush()
+        except zlib.error as exc:
+            raise ValueError('Invalid compressed configuration') from exc
+        if len(plain) != n_plain:
+            raise ValueError('ZTE chunk size mismatch')
+        output += plain
+        crc = zlib.crc32(compressed, crc)
+        if not cont:
+            break
+    else:
+        raise ValueError('Too many compressed ZTE chunks')
+
+    if pos != len(inner) or crc != header[5] or len(output) != header[2]:
+        raise ValueError('ZTE payload checksum or length mismatch')
+    if ET.fromstring(output).tag != 'DB':
+        raise ValueError('Payload is not a ZTE XML database')
+    return bytes(output)
+
+
+def web_backup_cipher(password: str) -> Cipher:
+    key = hashlib.sha256(password.encode('utf-8')).digest()
+    iv = hashlib.sha256(ZTE_IV).digest()[:16]
+    return Cipher(algorithms.AES(key), modes.CBC(iv))
+
+
+def decrypt_backup(blob: bytes, backup_password: str) -> bytes:
+    i = blob.find(MAGIC)
+    if i < 0:
+        raise ValueError('Type 6 ZTE container not found')
+    data = memoryview(blob)[i:]
+    offset = 128
+    sigmagic, _unused, siglen = struct.unpack_from('>III', data, offset)
+    if sigmagic != SIG_MAGIC or not (1 <= siglen <= 128):
+        raise ValueError('Unknown signature block')
+    offset += 12
+    signature = bytes(data[offset:offset+siglen]).decode('ascii')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{3,128}', signature):
+        raise ValueError(f'Unexpected ZTE signature {signature!r}')
+    offset += siglen
+    header = struct.unpack_from('>15I', data, offset)
+    if header[:2] != (PAYLOAD_MAGIC, 6):
+        raise ValueError('Expected ZTE Type 6 payload')
+    offset += 60
+    origlen, cipherlen, next_chunk = struct.unpack_from('>III', data, offset)
+    offset += 12
+    if (next_chunk != 0 or cipherlen % 16 != 0 or origlen > cipherlen
+            or offset+cipherlen > len(data) or origlen < 60):
+        raise ValueError('Unexpected ciphertext layout')
+    dec = web_backup_cipher(backup_password).decryptor()
+    inner = (dec.update(bytes(data[offset:offset+cipherlen])) + dec.finalize())[:origlen]
+    return unpack_zte_chunks(inner)
+
+
+def pack_zte_chunks(xml: bytes) -> bytes:
+    """Compress the XML in Type-0 chunks with data and header CRCs."""
+    chunk_size = 64 * 1024
+    crc, payload = 0, bytearray()
+    last_start = 60
+    for start in range(0, len(xml), chunk_size):
+        block = xml[start:start + chunk_size]
+        compressed = zlib.compress(block, level=9)
+        last_start = 60 + len(payload)
+        next_offset = last_start + 12 + len(compressed)
+        if start + len(block) == len(xml):
+            next_offset = 0
+        payload.extend(struct.pack('>III', len(block), len(compressed), next_offset))
+        payload.extend(compressed)
+        crc = zlib.crc32(compressed, crc)
+
+    fields = struct.pack('>6I', PAYLOAD_MAGIC, 0, len(xml), last_start, chunk_size, crc)
+    return fields + struct.pack('>I', zlib.crc32(fields)) + bytes(32) + payload
+
+
+def pack_web_backup(xml: bytes, password: str) -> bytes:
+    """Check XML syntax and build an encrypted ZTE F6600P WEB backup."""
+    if len(xml) > MAX_CONFIG_SIZE:
+        raise ValueError('XML exceeds the configuration size limit')
+    ET.fromstring(xml)
+
+    packed = pack_zte_chunks(xml)
+    enc = web_backup_cipher(password).encryptor()
+    ciphertext = enc.update(packed + bytes(-len(packed) % 16)) + enc.finalize()
+    signature = b'F6600P'
+    signature_block = struct.pack('>III', SIG_MAGIC, 0, len(signature)) + signature
+    type6_header = struct.pack('>II', PAYLOAD_MAGIC, 6) + bytes(52)
+    block_header = struct.pack('>III', len(packed), len(ciphertext), 0)
+    signed_size = len(signature_block) + len(type6_header) + len(block_header) + len(ciphertext)
+
+    outer = bytearray(MAGIC + bytes(112))
+    # ZTE's 128-byte outer header uses little-endian fields on this model.
+    struct.pack_into('<I', outer, 24, 4)
+    struct.pack_into('<IIII', outer, 60, 64, 2 << 16, len(outer), signed_size)
+    return bytes(outer) + signature_block + type6_header + block_header + ciphertext
+
+
+def decrypt_internal_config(blob: bytes, gpon_sn: str, router_mac: str) -> bytes:
+    """Decrypt the router's native Type-6 user DB without modifying the router.
+
+    This is NOT the WEB backup encryption: the key uses the router GPON serial
+    suffix and its own MAC1 (byte-reversed). The PC's MAC is irrelevant here.
+    """
+    if len(blob) < 88 or len(blob) > 32_000_000:
+        raise ValueError('Unexpected internal DB size')
+    magic, kind = struct.unpack_from('>II', blob)
+    if (magic, kind) != (PAYLOAD_MAGIC, 6):
+        raise ValueError('Internal file is not a raw Type-6 ZTE DB')
+    plain_len, cipher_len, following = struct.unpack_from('>III', blob, 60)
+    if (plain_len < 60 or cipher_len % 16 or plain_len > cipher_len or
+            cipher_len != len(blob)-72 or following != 0):
+        raise ValueError('Unexpected encrypted internal DB layout')
+
+    serial = gpon_sn.strip().upper()
+    if re.fullmatch(r'[A-Z]{4}[0-9A-F]{8}', serial):
+        serial = serial[4:]
+    if not re.fullmatch(r'[0-9A-F]{8}', serial):
+        raise ValueError('GPON serial suffix must contain exactly 8 hex digits')
+    mac_text = router_mac.replace(':', '').replace('-', '').strip()
+    if not re.fullmatch(r'[0-9A-Fa-f]{12}', mac_text):
+        raise ValueError('Router MAC1 is not a valid six-byte MAC')
+    key_material = serial + bytes.fromhex(mac_text)[::-1].hex()
+    key = hashlib.sha256(key_material.encode('ascii')).digest()
+    iv = hashlib.sha256(ZTE_IV).digest()[:16]
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    unwrapped = (decryptor.update(blob[72:]) + decryptor.finalize())[:plain_len]
+    return unpack_zte_chunks(unwrapped)
+
+
+def show2_value(raw_telnet: str, key: str) -> str | None:
+    match = re.search(r'(?im)^[ \t]*' + re.escape(key) +
+                      r'[ \t]*\[ID:[ \t]*\d+\][ \t]+is set to[ \t]+([^\r\n]+)', raw_telnet)
+    return match.group(1).strip() if match else None
 
 
 def extract_internal_identity(raw_telnet: str) -> tuple[str, str]:
@@ -49,6 +273,399 @@ def extract_internal_identity(raw_telnet: str) -> tuple[str, str]:
     if not sn or not mac:
         raise ValueError('setmac show2 did not return both GPONSN and MAC1')
     return (vendor + sn if vendor else sn), mac
+
+
+
+def records(xml: bytes, include_defaults: bool = False) -> dict[str, list[dict]]:
+    """Parse ZTE rows, optionally preserving the firmware's defval attributes.
+
+    The val attribute is the configured value. The defval attribute is the
+    firmware-provided default; it is not inferred from external password lists.
+    """
+    root = ET.fromstring(xml)
+    result: dict[str, list[dict]] = {}
+    for table in root.findall('Tbl'):
+        table_rows = []
+        for row in table.findall('Row'):
+            values = {el.attrib['name']: el.attrib.get('val', el.text or '')
+                      for el in row if 'name' in el.attrib}
+            if include_defaults:
+                values['_defaults'] = {
+                    el.attrib['name']: el.attrib['defval']
+                    for el in row if 'name' in el.attrib and 'defval' in el.attrib
+                }
+            table_rows.append(values)
+        result[table.attrib['name']] = table_rows
+    return result
+
+def find_admin_password(user_tables: dict) -> str:
+    for entry in user_tables.get('DevAuthInfo', []):
+        if (entry.get('User', '').lower() == 'admin' and
+                entry.get('Enable') == '1' and entry.get('Level') == '1' and
+                entry.get('Pass')):
+            return entry['Pass']
+    raise ValueError('Active admin password not found in DevAuthInfo')
+
+
+class Router:
+    def __init__(self, address: str, profile_name: str = DEFAULT_PROFILE):
+        if profile_name not in WEB_PROFILES:
+            raise ValueError(f'Unknown WEB profile: {profile_name}')
+        ip = ipaddress.ip_address(address)
+        if not ip.is_private or ip.is_loopback or ip.is_link_local:
+            raise ValueError('Router must have a private/local IP address')
+        self.base = f'http://{address}' if ip.version == 4 else f'http://[{address}]'
+        self.profile = WEB_PROFILES[profile_name]
+        self.s = requests.Session()
+        self.s.trust_env = False  # no corporate/Internet proxy for local credentials
+        self.s.headers.update({'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125 Safari/537.36'})
+        self.tmp_token = ''
+        self.home_html = ''
+
+    def get(self, tag: str = '', typ: str = '', **params):
+        p = {'_type':typ, '_tag':tag, **params} if tag else None
+        r = self.s.get(self.base+'/', params=p, timeout=TIMEOUT,
+                       headers={'X-Requested-With': 'XMLHttpRequest', 'Accept': '*/*'} if typ == 'menuData' else None)
+        r.raise_for_status()
+        return r
+
+    @staticmethod
+    def token_from_page(page: str) -> str:
+        match = re.search(r'var\s+_sessionTmpToken\s*=\s*"([^"\r\n]+)"', page)
+        if not match:
+            raise ValueError('Could not find session token in router page')
+        return codecs.decode(match.group(1), 'unicode_escape')
+
+    def login(self, username: str, password: str, expected_right: str | None = None):
+        self.get()  # initial cookie + login JS
+        j = self.s.get(self.base + self.profile['login_entry'], timeout=TIMEOUT).json()
+        sess = j.get('sess_token')
+        if not sess:
+            raise ValueError('Login token unavailable (already logged in or incompatible firmware)')
+        nonce_xml = self.s.get(self.base + self.profile['login_token'], timeout=TIMEOUT).text
+        nonce_root = ET.fromstring(nonce_xml)
+        nonce = ''.join(nonce_root.itertext()).strip()
+        if not nonce:
+            raise ValueError('Empty login challenge')
+        hashed = hashlib.sha256((password+nonce).encode('utf-8')).hexdigest()
+        resp = self.s.post(self.base+self.profile['login_entry'],
+                           data={'action':'login', 'Password':hashed, 'Username':username,
+                                 '_sessionTOKEN':sess}, timeout=TIMEOUT)
+        resp.raise_for_status()
+        result = resp.json()
+        if not result.get('login_need_refresh'):
+            raise ValueError('Login rejected by router (incorrect credentials or session restrictions)')
+        self.home_html = self.get().text
+        m = re.search(r'\bcurRight\s*=\s*["\'](\d+)["\']', self.home_html)
+        right = m.group(1) if m else None
+        if expected_right is not None and right != expected_right:
+            raise ValueError(f'Logged-in access level is {right!r}, expected {expected_right!r}')
+        self.tmp_token = self.token_from_page(self.home_html)
+        return right
+
+    def _public_key(self):
+        m = re.search(r'function\s+asyEncode\(srcStr\).*?\bvar\s+pubKey\s*=\s*("(?:\\.|[^"\\])*")',
+                      self.home_html, re.S)
+        if not m:
+            raise ValueError('Cannot find current firmware RSA encryption key in web JavaScript')
+        encoded = json.loads(m.group(1))
+        return serialization.load_pem_public_key(encoded.encode('ascii'))
+
+    def export_backup(self, backup_password: str) -> bytes:
+        page = self.get(self.profile['backup_page'], 'menuView', Menu3Location='0').text
+        tok = re.search(r'<input\b[^>]*\bid="TOKEN_DOWNLOAD"[^>]*\bvalue="([^"]+)"', page, re.I)
+        if not tok:
+            raise ValueError('Backup page token missing; wrong permissions or firmware')
+        download_token = html.unescape(tok.group(1))
+        # Encryption exactly as in captured Vodafone 2026 page: SJCL PBKDF2-SHA256,
+        # AES-128-CCM with 8-byte tag, RSA PKCS1 v1.5 wrapping of key and IV.
+        salt = os.urandom(8)
+        aeskey = hashlib.pbkdf2_hmac('sha256', b'webOriginVal', salt, 1000, dklen=16)
+        nonce = os.urandom(12)
+        ciphertext = AESCCM(aeskey, tag_length=8).encrypt(
+            nonce, backup_password.encode('utf-8'), b'Additional authenticated data')
+        keyinfo = base64.b64encode(aeskey).decode() + '&' + base64.b64encode(nonce).decode()
+        wrapped = self._public_key().encrypt(keyinfo.encode('utf-8'), rsa_padding.PKCS1v15())
+        # Reproduce *exactly* the JS postData string, including its leading '&'.
+        # Firmware V14 has commConf.IntegCheck=true; the router verifies a
+        # separate Check header: RSA_PKCS1v15(SHA256(raw_post_body).hexdigest()).
+        encoded_secret = quote(base64.b64encode(ciphertext).decode('ascii'), safe="~()*!.'-")
+        encoded_key = quote(base64.b64encode(wrapped).decode('ascii'), safe="~()*!.'-")
+        post_body = ('&sessToken=' + download_token + '&Comment=F6600PBackup'
+                     + '&Password=' + encoded_secret + '&encode=' + encoded_key
+                     + '&_sessionTOKEN=' + self.tmp_token)
+        headers = {'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8'}
+        if re.search(r'"IntegCheck"\s*:\s*true', self.home_html):
+            integrity = hashlib.sha256(post_body.encode('utf-8')).hexdigest()
+            check = self._public_key().encrypt(integrity.encode('ascii'), rsa_padding.PKCS1v15())
+            headers['Check'] = base64.b64encode(check).decode('ascii')
+        permit = self.s.post(self.base+self.profile['prepare_backup'],
+                             data=post_body.encode('ascii'), headers=headers, timeout=TIMEOUT)
+        permit.raise_for_status()
+        # Router returns an XML success envelope when it accepts the request.
+        permit_xml = ET.fromstring(permit.content)
+        p = {c.tag:(c.text or '') for c in permit_xml}
+        if p.get('IF_ERRORSTR','').upper() != 'SUCC' or p.get('IF_ERRORID','0') != '0':
+            raise ValueError(f'Backup preparation rejected: {p.get("IF_ERRORSTR", "unknown")[:100]}')
+        # HTML form named fDownload; order of fields as in browser DOM:
+        # vdfCfgConfig (empty hidden input), then TOKEN_DOWNLOAD.
+        # urllib3 encodes two ordinary multipart form fields (no filename).
+        body, content_type = encode_multipart_formdata([
+            ('vdfCfgConfig', ''), ('TOKEN_DOWNLOAD', download_token)
+        ])
+        response = self.s.post(self.base+self.profile['download_backup'],
+                               data=body, headers={'Content-Type':content_type},
+                               timeout=(5,90))
+        if MAGIC not in response.content or len(response.content) < 256 or response.status_code != 200:
+            message = ''
+            try:
+                root = ET.fromstring(response.content)
+                message = root.findtext('IF_ERRORSTR') or root.findtext('IF_ERRORTYPE') or ''
+            except ET.ParseError:
+                if b'SessionTimeout' in response.content:
+                    message = 'SessionTimeout'
+            raise ValueError('Backup download failed: HTTP %s, %s bytes, %s%s' % (
+                response.status_code, len(response.content),
+                response.headers.get('Content-Type', 'unknown content type'),
+                ', response: ' + message[:100] if message else ''))
+        return response.content
+
+    def logout(self):
+        if self.tmp_token:
+            try:
+                self.s.post(self.base+self.profile['logout'],
+                            data={'IF_LogOff':'1', '_sessionTOKEN':self.tmp_token}, timeout=TIMEOUT)
+            except requests.RequestException:
+                pass
+        self.s.close()
+
+
+
+def backup_password_new() -> str:
+    """Generate a strong password that fits the WEB backup form."""
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+    return 'Zb4' + ''.join(secrets.choice(alphabet) for _ in range(21))
+
+
+
+def extract_serial_from_header(blob: bytes) -> str | None:
+    """Board S/N is 4 vendor ASCII bytes followed by 4 serial bytes."""
+    pos = blob.find(MAGIC)
+    header = blob[:pos] if pos >= 0 else b''
+    m = re.search(rb'Board S/N\s*:\s*([0-9A-Fa-f]{16})', header)
+    if not m:
+        return None
+    try:
+        value = bytes.fromhex(m.group(1).decode('ascii'))
+        if all(32 <= c < 127 for c in value[:4]):
+            return value[:4].decode('ascii') + value[4:].hex().upper()
+    except (ValueError, UnicodeError):
+        pass
+    return None
+
+
+def display(v: object) -> str:
+    """Stable one-line representation in TXT (no tab/newline injection)."""
+    if v is None or v == '':
+        return '(not provided)'
+    return str(v).replace('\\', '\\\\').replace('\r', '\\r').replace('\n', '\\n').replace('\t', '\\t')
+
+
+def default_password_lines(row: dict, field: str, label: str = 'Default password') -> list[str]:
+    """Read the default of this exact password field from its DM defval.
+
+    Missing or empty defaults are never guessed or replaced with vendor-wide
+    credentials. Keep the configured value and its default adjacent.
+    """
+    default = row.get('_defaults', {}).get(field)
+    if default is None or default == '':
+        return []
+    return ['  ' + label + ': ' + display(default)]
+
+def enabled_label(value: str | None) -> str:
+    return {'1': 'Enabled', '0': 'Disabled'}.get(str(value), display(value))
+
+
+def extract_router_mac(data: dict[str, list[dict]]) -> str | None:
+    """Extract the device's base MAC from its own Ethernet interface tables.
+
+    Never fall back to client, bridge-neighbor, or Wi-Fi station MACs.
+    User-only backups may omit these tables entirely.
+    """
+    for table in ('EthLink', 'EthPortConfProduct'):
+        for row in data.get(table, []):
+            value = str(row.get('MACAddress') or '').strip()
+            if re.fullmatch(r'(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', value):
+                if value.lower() not in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'):
+                    return value.lower()
+    return None
+
+
+def make_credentials_text(xml: bytes, admin_blob: bytes,
+                          statuses: dict | None = None) -> str:
+    data = records(xml, include_defaults=True)
+    lines = []
+    gpon = extract_serial_from_header(admin_blob)
+    mac = extract_router_mac(data)
+    if gpon:
+        lines.append('GPON Serial Number: ' + gpon)
+    if mac:
+        lines.append('Router MAC Address: ' + mac)
+    elif gpon:
+        lines.append('Router MAC Address: (not provided)')
+    lines.append('')
+
+    sections: dict[str, list[list[str]]] = {}
+
+    def section(name: str, rows: list[list[str]]) -> None:
+        if rows:
+            sections[name] = rows
+
+    vlan_by_id = {x.get('ViewName'): x for x in data.get('EthVlan', [])}
+    ppp_by_id = {x.get('ViewName'): x for x in data.get('PPPIF', [])}
+    wan_rows: list[list[str]] = []
+    current_statuses = statuses or {}
+    wan = sorted(data.get('WANCPPP', []), key=lambda x: (
+        current_statuses.get(x.get('WANCName', ''), '') != 'Connected',
+        x.get('WANCName', '')))
+    for w in wan:
+        p = ppp_by_id.get(w.get('PPPInterface'), {})
+        v = vlan_by_id.get(w.get('EthVlan') or p.get('LowerLayers'), {})
+        row = [f'Profile: {display(w.get("WANCName"))}',
+               f'  PPPoE username: {display(p.get("Username"))}',
+               f'  PPPoE password: {display(p.get("Password"))}']
+        row.extend(default_password_lines(p, 'Password'))
+        row.append('  VLAN ID: ' + display(v.get('VLANID')))
+        if '8021Priority' in v:
+            row.append('  VLAN priority: ' + display(v['8021Priority']))
+        if w.get('WANCName') in current_statuses:
+            row.append('  Connection status: ' + display(current_statuses[w['WANCName']]))
+        wan_rows.append(row)
+    if not wan_rows:
+        for i, p in enumerate(data.get('PPPIF', []), 1):
+            v = vlan_by_id.get(p.get('LowerLayers'), {})
+            row = [f'PPPoE interface {i}:',
+                   '  Username: ' + display(p.get('Username')),
+                   '  Password: ' + display(p.get('Password'))]
+            row.extend(default_password_lines(p, 'Password'))
+            row.append('  VLAN ID: ' + display(v.get('VLANID')))
+            wan_rows.append(row)
+    section('INTERNET / PPPoE / VLAN', wan_rows)
+
+    account_rows: list[list[str]] = []
+    accounts = sorted(data.get('DevAuthInfo', []), key=lambda row: (
+        row.get('Enable') != '1', row.get('Level') != '1', row.get('User', '')))
+    for i, a in enumerate(accounts, 1):
+        row = [f'Account {i}: {display(a.get("User"))}',
+               '  Password: ' + display(a.get('Pass'))]
+        row.extend(default_password_lines(a, 'Pass'))
+        row.extend(['  Access level: ' + display(a.get('Level')),
+                    '  Status: ' + enabled_label(a.get('Enable'))])
+        if a.get('AppID'):
+            row.append('  AppID: ' + display(a['AppID']))
+        account_rows.append(row)
+    section('ROUTER ACCOUNTS', account_rows)
+
+    ssh_rows: list[list[str]] = []
+    for r in data.get('SSHCfg', []):
+        row = ['SSH:',
+               '  Username: ' + display(r.get('SSH_UserName')),
+               '  Password: ' + display(r.get('SSH_PassWord'))]
+        row.extend(default_password_lines(r, 'SSH_PassWord'))
+        row.extend(['  Port: ' + display(r.get('SSH_Port')),
+                    '  Status: ' + enabled_label(r.get('SSH_Enable'))])
+        ssh_rows.append(row)
+    for r in data.get('TelnetCfg', []):
+        row = ['Telnet:',
+               '  Username: ' + display(r.get('TS_UName')),
+               '  Password: ' + display(r.get('TS_UPwd'))]
+        row.extend(default_password_lines(r, 'TS_UPwd'))
+        row.extend(['  Port: ' + display(r.get('TS_Port')),
+                    '  LAN: ' + enabled_label(r.get('Lan_Enable'))])
+        ssh_rows.append(row)
+    section('SSH / TELNET', ssh_rows)
+
+    acs_rows: list[list[str]] = []
+    for r in data.get('MgtServer', []):
+        row = ['ACS / TR-069:',
+               '  URL: ' + display(r.get('URL')),
+               '  Username: ' + display(r.get('UserName')),
+               '  Password: ' + display(r.get('Password'))]
+        row.extend(default_password_lines(r, 'Password'))
+        row.extend(['  Connection request username: ' + display(r.get('ConnectionRequestUsername')),
+                    '  Connection request password: ' + display(r.get('ConnectionRequestPassword'))])
+        row.extend(default_password_lines(r, 'ConnectionRequestPassword',
+                                          label='  Connection request default password'.strip()))
+        if r.get('PKCS12PassWord'):
+            row.append('  PKCS#12 password: ' + display(r['PKCS12PassWord']))
+            row.extend(default_password_lines(r, 'PKCS12PassWord',
+                                              label='Default PKCS#12 password'))
+        acs_rows.append(row)
+    section('REMOTE MANAGEMENT', acs_rows)
+
+    sip_rows: list[list[str]] = []
+    for i, a in enumerate(data.get('VoIPSIPLine', []), 1):
+        if not any(a.get(k) for k in ('AuthUserName', 'AuthPassword', 'DigestUserName')):
+            continue
+        row = [f'SIP line {i}:',
+               '  Username: ' + display(a.get('AuthUserName')),
+               '  Password: ' + display(a.get('AuthPassword'))]
+        row.extend(default_password_lines(a, 'AuthPassword'))
+        for key in ('DigestUserName', 'AuthUserName3', 'DisplayName'):
+            if a.get(key):
+                row.append('  ' + key + ': ' + display(a[key]))
+        sip_rows.append(row)
+    for a in data.get('VoIPSIPServer', []):
+        server = [f'  {key}: {display(a[key])}' for key in (
+            'ProxyServer1', 'ProxyServerPort1', 'RegistrarServer1',
+            'RegistrarServerPort1', 'OutboundProxy1', 'OutboundProxyPort1') if a.get(key)]
+        if server:
+            sip_rows.append(['SIP servers:'] + server)
+    section('VOIP / SIP', sip_rows)
+
+    extras: list[list[str]] = []
+    for table, u, pw in (
+        ('FTPUser', 'Username', 'Password'),
+        ('SambaUser', 'UserName', 'PassWord'),
+        ('DDNSClient', 'Username', 'Password'),
+    ):
+        for i, r in enumerate(data.get(table, []), 1):
+            if not r.get(u) and not r.get(pw):
+                continue
+            row = [f'{table} {i}:',
+                   '  Username: ' + display(r.get(u)),
+                   '  Password: ' + display(r.get(pw))]
+            row.extend(default_password_lines(r, pw))
+            extras.append(row)
+    section('FTP / SAMBA / DDNS', extras)
+
+    wifi_by_id = {r.get('ViewName'): r for r in data.get('WLANCfg', [])}
+    wifi_rows: list[list[str]] = []
+    for p in data.get('WLANPSK', []):
+        w = wifi_by_id.get(p.get('WLANViewName'), {})
+        if w.get('Enable') != '1':
+            continue
+        secret_field = 'KeyPassphrase' if p.get('KeyPassphrase') else 'PreSharedKey'
+        secret = p.get(secret_field)
+        if not secret:
+            continue
+        row = ['SSID: ' + display(w.get('ESSID')),
+               '  Wi-Fi password: ' + display(secret)]
+        row.extend(default_password_lines(p, secret_field))
+        wifi_rows.append(row)
+    section('WI-FI', wifi_rows)
+
+    order = ('ROUTER ACCOUNTS', 'SSH / TELNET', 'INTERNET / PPPoE / VLAN',
+             'REMOTE MANAGEMENT', 'VOIP / SIP', 'FTP / SAMBA / DDNS', 'WI-FI')
+    for name in order:
+        rows = sections.get(name, [])
+        if not rows:
+            continue
+        lines.append('=== ' + name + ' ===')
+        for row in rows:
+            lines.extend(row)
+            lines.append('')
+    return '\n'.join(lines).rstrip() + '\n'
 
 
 # AES-192 key pools and factory protocol model adapted from
@@ -77,10 +694,6 @@ _KEY_POOLS = [
 
 def route_interface(ip: str) -> tuple[str, bytes]:
     """Return the IPv4 source IP and MAC of precisely that local interface."""
-    try:
-        import psutil
-    except ImportError:
-        raise ValueError('Temporary Telnet requires psutil') from None
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.connect((ip, 80))
         source = udp.getsockname()[0]
@@ -130,14 +743,25 @@ def _aes_ecb(key: bytes, content: bytes, decrypt: bool = False) -> bytes:
     return op.update(content) + op.finalize()
 
 
-def probe_existing_telnet(ip: str) -> socket.socket | None:
-    """Only an explicit refusal permits considering temporary access."""
+def probe_existing_telnet(ip: str) -> tuple[str, socket.socket | None]:
+    """Keep a responsive TCP connection for login; treat TCP timeout as dormant.
+
+    On this F6600P, TCP/23 can time out while the factory Telnet service is
+    temporarily unresponsive. A refused connection can also mean unavailable.
+    Either outcome permits ONE factory activation attempt during this run.
+    Other network errors remain inconclusive and must not trigger activation.
+    """
     try:
-        return socket.create_connection((ip, 23), timeout=4)
-    except ConnectionRefusedError:
-        return None
+        sock = socket.create_connection((ip, 23), timeout=4)
+        sock.settimeout(0.6)
+        return 'open', sock
+    except (ConnectionRefusedError, TimeoutError):
+        return 'unresponsive', None
     except OSError as exc:
-        raise ConnectionError('Telnet state unknown. No changes were requested.') from exc
+        raise ConnectionError(
+            f'TCP/23 state is uncertain ({type(exc).__name__}: {exc}); '
+            'factory activation skipped'
+        ) from exc
 
 
 class FactoryTelnet:
@@ -145,16 +769,16 @@ class FactoryTelnet:
     def __init__(self, ip: str, factory_user: str, factory_password: str, mac: bytes,
                  profile_name: str = DEFAULT_PROFILE):
         self.ip = ip
-        self.profile_name = profile_name
         self.profile = WEB_PROFILES[profile_name]
         self.user = factory_user
         self.password = factory_password
         self.mac = mac
         self.base = f'http://{ip}'
-        self.http = RouterSession()
+        self.http = requests.Session()
+        self.http.trust_env = False
         self.http.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': f'{self.base}/login.html'})
         self.key: bytes | None = None
-        self.close_required = False
+        self.credentials: tuple[str, str] | None = None
 
     def _post(self, path: str, raw: bytes) -> requests.Response:
         r = self.http.post(self.base + path, data=raw,
@@ -219,17 +843,15 @@ class FactoryTelnet:
 
     def open(self) -> tuple[str, str]:
         self._authenticated()
-        # On a lost response the service may already have been enabled.
-        self.close_required = True
         r = self._encrypted('FactoryMode.gch?mode=2&user=notused')
         if r.status_code != 200:
-            self.close_required = False
             raise ValueError(f'Temporary Telnet activation rejected (HTTP {r.status_code})')
         answer = _aes_ecb(self.key, r.content, decrypt=True).rstrip(b'\0').decode('utf-8', 'replace')
         m = re.search(r'[?&]user=([^&\s]+)&pass=([^&\s]+)', answer)
         if not m:
             raise ValueError('Factory reply does not contain temporary Telnet credentials')
-        return m.group(1), m.group(2)
+        self.credentials = (m.group(1), m.group(2))
+        return self.credentials
 
     def request_close(self) -> None:
         """Request Telnet closure with a fresh factory login.
@@ -286,7 +908,7 @@ class TelnetShell:
             if final != 0:
                 raise ValueError('Telnet rejected the credentials')
             self.authenticated = True
-        except BaseException:
+        except Exception:
             self.close()
             raise
 
@@ -316,7 +938,7 @@ class TelnetShell:
                 try:
                     if not sock.recv(2048):
                         break
-                except OSError:
+                except (OSError, socket.timeout):
                     break
         finally:
             sock.close()
@@ -436,148 +1058,408 @@ def telnet_fetch_user_config(shell: TelnetShell) -> bytes:
             if match and hashlib.sha256(data).hexdigest().lower() != match.group(1).lower():
                 raise ValueError('remote checksum mismatch')
             return data
-        except (ValueError, OSError) as exc:
+        except (ValueError, TimeoutError, ConnectionError, OSError) as exc:
             errors.append(f'{encoder}: {type(exc).__name__}: {str(exc)[:80]}')
     raise ValueError('Could not transfer the internal configuration (' + '; '.join(errors) + ')')
 
 
-def close_temporary(factory: FactoryTelnet) -> None:
-    """Only request closure for a service started by this run."""
-    if not factory.close_required:
-        return
-    print('Requesting closure of temporary Telnet access…', flush=True)
+def telnet_readout(shell: TelnetShell) -> tuple[str, bytes | None]:
+    """Read GPON identity and the pre-existing internal config file."""
+    chunks = []
+    internal_file = None
     try:
-        # The firmware requires a new factory session for the close request.
-        closer = FactoryTelnet(factory.ip, factory.user, factory.password, factory.mac,
-                               profile_name=factory.profile_name)
-        try:
-            closer.request_close()
-        finally:
-            closer.http.close()
-    except BaseException:
-        warn('Telnet closure was not confirmed. Check the router immediately.')
-        raise
-    print('Close request accepted. Verify Telnet is off when finished.')
+        chunks.append('$ setmac show2\n' + shell.command('setmac show2') + '\n')
+    except (ValueError, TimeoutError, ConnectionError, OSError) as exc:
+        chunks.append('[setmac show2: ' + type(exc).__name__ + ']\n')
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return '\n'.join(chunks), None
+    try:
+        internal_file = telnet_fetch_user_config(shell)
+    except (ValueError, TimeoutError, ConnectionError, OSError) as exc:
+        chunks.append('[Internal file unavailable: ' + str(exc)[:250] + ']\n')
+    return '\n'.join(chunks).strip() + '\n', internal_file
 
 
-def collect_telnet(ip: str, out: Path, admin_password: str | None,
-                   profile: str) -> None:
-    """Optional console-only step. Preserve existing service state."""
-    with ExitStack() as cleanup:
-        existing = probe_existing_telnet(ip)
-        if existing is not None:
-            cleanup.callback(existing.close)
-            user = input('Telnet username: ').strip()
-            password = secret('Telnet password: ')
-            if not user or not password:
-                raise ValueError('Telnet username and password are required')
-            shell = TelnetShell(ip, user, password, existing_socket=existing)
-        else:
-            if not admin_password:
-                raise ValueError('Temporary Telnet requires an administrator WEB login.')
-            if input('Allow temporary Telnet on this router? [y/N] ').strip().lower() not in ('y', 'yes'):
-                raise ValueError('Temporary access declined. WEB files were kept.')
-            _, mac = route_interface(ip)
-            factory = FactoryTelnet(ip, 'admin', admin_password, mac, profile_name=profile)
-            cleanup.callback(factory.http.close)
-            cleanup.callback(close_temporary, factory)
-            credentials = factory.open()
-            shell = TelnetShell(ip, *credentials)
-        cleanup.callback(shell.close)
-        text = shell.command('setmac show2')
-        if not text.strip():
-            raise ValueError('No internal parameters returned')
-        safe_write(out / 'telnet_show2.txt', (text + '\n').encode('utf-8'))
-        identity = extract_internal_identity(text)
-        internal = telnet_fetch_user_config(shell)
-
-    xml = decrypt_internal_config(internal, *identity)
-    safe_write(out / 'telnet_dbase.xml', xml)
-
-
-def offline(filename: Path, parent: Path | None, report: bool) -> Result:
-    source, kind, data = read_input(filename)
-    if kind == 'web':
-        return unpack_web(data, secret('Backup password: '), parent or Path.cwd(), report)
-    if report:
-        raise ValueError('--report applies only to a WEB export or WEB backup')
-    if kind == 'native':
-        serial = input('GPON serial: ').strip()
-        mac = input('Router MAC1: ').strip()
-        return unpack_native(data, serial, mac, parent or Path.cwd())
-
-    output = backup_path(source, parent)
-    if output.exists():
-        raise FileExistsError(f'Backup already exists: {output}')
-    password = secret('New backup password: ')
-    if not password:
-        raise ValueError('Backup password is required')
-    if sys.stdin.isatty() and password != secret('Repeat password: '):
-        raise ValueError('Passwords do not match')
-    default = serial_hint(source.parent)
-    hint = f' [{default}]' if default else ''
+def new_output_dir() -> Path:
+    stamp = datetime.datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')
+    base = Path.cwd() / ('zte_export_' + stamp)
+    folder, n = base, 1
     while True:
-        serial = input(f'GPON serial (e.g. ZTEG12345678){hint}: ').strip() or default
-        if SERIAL.fullmatch(serial):
-            return rebuild(source, data, password, serial, parent)
-        warn('Enter four vendor letters and eight hexadecimal digits.')
+        try:
+            folder.mkdir(mode=0o700)
+            return folder
+        except FileExistsError:
+            folder = base.with_name(f'{base.name}_{n}')
+            n += 1
 
 
-def online(profile: str, parent: Path, report: bool, telnet: bool) -> Result:
-    ip = private_ipv4(input('Router IPv4 [192.168.1.1]: ').strip() or '192.168.1.1')
-    user = input('WEB username [user]: ').strip() or 'user'
-    password = secret('WEB password: ')
-    print('Exporting WEB configuration…', flush=True)
-    result, admin = export_web(ip, user, password, parent, report, profile)
-    if not telnet:
-        return result
-
-    print(f'WEB files saved in {result.path}', flush=True)
+def _read_status(router: Router) -> dict[str, str]:
+    """Optional read-only status; failure must not prevent config export."""
+    result = {}
     try:
-        collect_telnet(ip, result.path, password if admin and user == 'admin' else None, profile)
-    except (OSError, EOFError, ValueError, struct.error) as exc:
-        warning = f'Telnet export incomplete. {exc or type(exc).__name__}'
-        return Result(result.path, ' '.join(filter(None, (result.warning, warning))))
+        resp = router.get(router.profile['wan_status'], 'menuData')
+        root = ET.fromstring(resp.content)
+        for group in root:
+            for instance in group.findall('Instance'):
+                fields = {}
+                items = list(instance)
+                for index, item in enumerate(items[:-1]):
+                    if item.tag == 'ParaName' and items[index+1].tag == 'ParaValue':
+                        fields[item.text or ''] = items[index+1].text or ''
+                if fields.get('WANCName'):
+                    result[fields['WANCName']] = fields.get('ConnStatus', '')
+    except (ValueError, ET.ParseError, requests.RequestException):
+        pass
     return result
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description='Export a ZTE F6600P WEB configuration or process a local backup.',
-        epilog='For the desktop app use ZTE-F6600P-GUI.exe or python zte_gui.py.')
-    parser.add_argument('backup', nargs='?', type=Path,
-                        help='WEB backup or native Type 6 DB to decrypt, XML or folder to rebuild')
-    parser.add_argument('--profile', choices=sorted(WEB_PROFILES), help='WEB endpoint profile')
-    parser.add_argument('-o', '--output-dir', type=Path, help='existing destination folder')
-    parser.add_argument('--report', action='store_true',
-                        help='also write a sensitive plain-text WEB credentials report')
-    parser.add_argument('--telnet', action='store_true',
-                        help='also collect internal configuration over Telnet (online only)')
-    args = parser.parse_args(argv)
-    if args.backup and (args.profile or args.telnet):
-        parser.error('--profile and --telnet require online mode')
+def save_config(out: Path, xml: bytes, blob: bytes,
+                statuses: dict[str, str] | None = None) -> None:
+    # WEB XML and the credential report are the guaranteed outputs.
+    safe_write(out / 'webcfg_dbase.xml', xml)
     try:
-        if args.output_dir is not None and not args.output_dir.is_dir():
-            raise ValueError('Choose an existing output folder')
-        if args.backup:
-            result = offline(args.backup, args.output_dir, args.report)
-        else:
-            result = online(args.profile or DEFAULT_PROFILE, args.output_dir or Path.cwd(),
-                            args.report, args.telnet)
-        print(f'Saved: {result.path}')
-        if result.warning:
-            warn(result.warning)
-            return 2
+        report = make_credentials_text(xml, blob, statuses)
+    except Exception as exc:
+        report = 'Report error: ' + type(exc).__name__ + '\n'
+    safe_write(out / 'webcfg_creds.txt', report.encode('utf-8'))
+    Progress.ok('webcfg_dbase.xml, webcfg_creds.txt')
+
+
+def ask_packing_serial(directory: Path) -> str:
+    serial_format = re.compile(r'[A-Za-z]{4}[0-9A-Fa-f]{8}')
+    try:
+        report = (directory / 'telnet_show2.txt').read_text(encoding='utf-8-sig', errors='replace')
+    except FileNotFoundError:
+        report = ''
+    candidate = show2_value(report, 'GPONSN') or ''
+    if re.fullmatch(r'[0-9A-Fa-f]{8}', candidate):
+        candidate = (show2_value(report, 'VENDORID') or '') + candidate
+    default = candidate.upper() if serial_format.fullmatch(candidate) else ''
+    hint = f' [{default}]' if default else ''
+    while True:
+        serial = input(f'    > GPON serial (e.g. ZTEG12345678){hint}: ').strip() or default
+        if serial_format.fullmatch(serial):
+            return serial.upper()
+        Progress.warn('Enter the four-letter vendor ID followed by eight hexadecimal digits.')
+
+
+def pack_xml_file(filename: Path, xml: bytes) -> int:
+    Progress.title('ZTE WEB backup - packing')
+    output = filename.with_name(f'{filename.stem}_repacked.cfg')
+    try:
+        # Skip compression on a repeat run. safe_write also handles concurrent writers.
+        if output.exists():
+            raise FileExistsError(output)
+        password = input('    > Password for WEB restore: ')
+        if not password:
+            raise ValueError('Backup password is required')
+        backup = pack_web_backup(xml, password)
+        serial = ask_packing_serial(filename.parent)
+        board_sn = serial[:4].encode('ascii') + bytes.fromhex(serial[4:])
+        header = f'Board S/N:{board_sn.hex().upper()}\n'.encode('ascii')
+        safe_write(output, header + backup)
+        Progress.ok(f'Created WEB backup: {output.resolve()}')
         return 0
+    except FileExistsError:
+        Progress.warn(f'Backup already exists: {output}')
+        return 1
+    except (OSError, ValueError, LookupError, ET.ParseError, zlib.error) as exc:
+        Progress.warn(f'WEB backup packing failed: {type(exc).__name__}: {exc}')
+        return 1
+
+
+def offline_input_kind(filename: Path, blob: bytes) -> str:
+    if not blob:
+        raise ValueError(f'Input file is empty: {filename}')
+    if blob.startswith(struct.pack('>II', PAYLOAD_MAGIC, 6)):
+        return 'native'
+    if MAGIC in blob:
+        return 'web'
+    # The extension also routes malformed XML to the parser for a line/column error.
+    if (filename.suffix.lower() == '.xml' or re.match(rb'\s*<', blob)
+            or blob.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE,
+                                codecs.BOM_UTF32_BE, b'\x00<'))):
+        return 'xml'
+    raise ValueError(f'Unrecognized file format: {filename}')
+
+
+def offline(filename: Path) -> int:
+    try:
+        if filename.is_dir():
+            filename = filename / 'webcfg_dbase.xml'
+        if not filename.is_file():
+            raise ValueError(f'Expected an existing input file: {filename}')
+        blob = filename.read_bytes()
+        kind = offline_input_kind(filename, blob)
+        if kind == 'xml':
+            return pack_xml_file(filename, blob)
+
+        Progress.title('ZTE configuration export - offline')
+        Progress.stage(1, 'Decrypting and validating configuration')
+        if kind == 'native':
+            serial = input('    > GPON serial (ZTEG...): ').strip()
+            mac = input('    > Router MAC1: ').strip()
+            xml = decrypt_internal_config(blob, serial, mac)
+            name = 'telnet_dbase.xml'
+        else:
+            password = input('    > Backup password: ')
+            if not password:
+                raise ValueError('Backup password is required')
+            xml = decrypt_backup(blob, password)
+            name = 'webcfg_dbase.xml'
+        out = new_output_dir()
+        safe_write(out / name, xml)
+        if kind == 'native':
+            Progress.ok(name)
+        else:
+            safe_write(out / 'webcfg_creds.txt',
+                       make_credentials_text(xml, blob).encode('utf-8'))
+            Progress.ok(name + ', webcfg_creds.txt')
+        Progress.finish(out)
+        return 0
+    except (OSError, ValueError, ET.ParseError, struct.error, zlib.error) as exc:
+        Progress.warn(f'Offline export failed: {type(exc).__name__}: {exc}')
+        return 1
+
+
+def ask_keep_telnet() -> bool:
+    """Default to closing temporary access; EOF also selects the safe default."""
+    try:
+        answer = input('    > Keep Telnet open? [y/N]: ').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        Progress.action('Using default: close Telnet')
+        return False
+    return answer in ('y', 'yes')
+
+
+def save_telnet_credentials(out: Path, ip: str, creds: tuple[str, str]) -> None:
+    safe_write(out / 'telnet_creds.txt',
+               (f'Host: {ip}\nPort: 23\nUsername: {creds[0]}\n'
+                f'Password: {creds[1]}\n').encode('utf-8'))
+
+
+def finish_telnet(ip: str, out: Path, creds: tuple[str, str] | None,
+                  factory: FactoryTelnet | None, admin_password: str,
+                  access_confirmed: bool, profile_name: str) -> bool:
+    """Ask once and request factory closure, without a TCP/23 verification."""
+    if not access_confirmed:
+        Progress.action('No confirmed Telnet access to manage')
+        return True
+
+    if ask_keep_telnet():
+        if creds:
+            try:
+                save_telnet_credentials(out, ip, creds)
+                Progress.ok('telnet_creds.txt')
+            except OSError as exc:
+                Progress.warn(f'Could not save Telnet credentials: {exc}')
+        Progress.action('Telnet left enabled; reboot after use')
+        return True
+
+    Progress.action('Requesting temporary Telnet closure')
+    closer = None
+    try:
+        # Closing is a new factory operation with the SAME administrator login
+        # used for activation, not the temporary Telnet username/password.
+        _, mac = route_interface(ip)
+        closer = FactoryTelnet(ip, 'admin', admin_password, mac,
+                               profile_name=profile_name)
+        closer.request_close()
+    except (ValueError, requests.RequestException, OSError, TimeoutError) as exc:
+        # Never retry the close or infer its success from TCP port 23.
+        if creds:
+            try:
+                save_telnet_credentials(out, ip, creds)
+                Progress.ok('telnet_creds.txt')
+            except OSError as save_exc:
+                Progress.warn(f'Could not save Telnet credentials: {save_exc}')
+        Progress.warn(f'Telnet closure failed: {type(exc).__name__}: {exc}')
+        return False
+    finally:
+        if closer is not None:
+            closer.http.close()
+
+    Progress.action('Telnet close request accepted')
+    return True
+
+
+def online(profile_name: str = DEFAULT_PROFILE) -> int:
+    Progress.title('ZTE configuration export - online')
+    Progress.stage(1, 'Router connection')
+    ip = input('    > Router IP [192.168.1.1]: ').strip() or '192.168.1.1'
+    login_user = input('    > Username [user]: ').strip() or 'user'
+    login_password = input('    > Password: ')
+    if not login_password:
+        Progress.warn('User password is required')
+        return 1
+    try:
+        address = ipaddress.ip_address(ip)
+        if address.version != 4 or not address.is_private or address.is_link_local or address.is_loopback:
+            raise ValueError('A private IPv4 address is required')
+    except ValueError as exc:
+        Progress.warn(str(exc))
+        return 1
+
+    out = None
+    admin_password = None
+    status = {}
+    session_password = backup_password_new()
+    Progress.stage(2, 'WEB configuration')
+    try:
+        session = Router(ip, profile_name)
+        try:
+            Progress.action(f'Logging in as {login_user}')
+            role = session.login(login_user, login_password)
+            status = _read_status(session)
+            if role == '1':
+                admin_password = login_password
+                Progress.action('Downloading administrator backup')
+                admin_blob = session.export_backup(session_password)
+                admin_xml = decrypt_backup(admin_blob, session_password)
+            else:
+                Progress.action('Downloading user backup and locating admin account')
+                user_blob = session.export_backup(session_password)
+                user_xml = decrypt_backup(user_blob, session_password)
+                admin_password = find_admin_password(records(user_xml))
+        finally:
+            session.logout()
+        if role != '1':
+            Progress.action('Logging in as admin and downloading full backup')
+            admin = Router(ip, profile_name)
+            try:
+                admin.login('admin', admin_password, expected_right='1')
+                status = _read_status(admin) or status
+                admin_blob = admin.export_backup(session_password)
+                admin_xml = decrypt_backup(admin_blob, session_password)
+            finally:
+                admin.logout()
+        out = new_output_dir()
+        save_config(out, admin_xml, admin_blob, status)
+    except (requests.RequestException, ValueError, ET.ParseError, OSError,
+            struct.error, zlib.error, TimeoutError, ConnectionError) as exc:
+        Progress.warn(f'WEB export failed: {type(exc).__name__}: {exc}')
+        if out:
+            Progress.finish(out, 'PARTIAL')
+        return 1
+
+    Progress.stage(3, 'Telnet and internal configuration')
+    factory: FactoryTelnet | None = None
+    shell: TelnetShell | None = None
+    existing_socket: socket.socket | None = None
+    credentials: tuple[str, str] | None = None
+    access_confirmed = False
+    internal_text = ''
+    internal_data = None
+    saved_internal_dbase = False
+    saved_show2 = False
+    interrupted = False
+    try:
+        Progress.action('Checking Telnet availability')
+        state, existing_socket = probe_existing_telnet(ip)
+        already_open = state == 'open'
+        if already_open:
+            Progress.action('Using existing Telnet session')
+            telnet_user = input('    > Telnet username: ').strip()
+            telnet_password = input('    > Telnet password: ')
+            if not telnet_user or not telnet_password:
+                raise ValueError('Telnet username and password are required')
+            sock_for_login, existing_socket = existing_socket, None
+            try:
+                shell = TelnetShell(ip, telnet_user, telnet_password,
+                                    existing_socket=sock_for_login)
+            except TimeoutError as exc:
+                if 'waiting for login prompt' not in str(exc):
+                    raise
+                already_open = False
+                Progress.action('No login prompt; trying a single factory activation')
+            else:
+                credentials = (telnet_user, telnet_password)
+                access_confirmed = True
+        if not already_open:
+            Progress.action('Opening temporary Telnet via factory interface')
+            _, client_mac = route_interface(ip)
+            factory = FactoryTelnet(ip, 'admin', admin_password, client_mac,
+                                   profile_name=profile_name)
+            credentials = factory.open()
+            access_confirmed = True  # Factory reported successful activation.
+
+        if shell is None:
+            shell = TelnetShell(ip, *credentials)
+            access_confirmed = True
+        Progress.action('Reading GPON identity and internal database')
+        internal_text, internal_data = telnet_readout(shell)
+        if internal_data is not None:
+            try:
+                serial, mac1 = extract_internal_identity(internal_text)
+                clear_xml = decrypt_internal_config(internal_data, serial, mac1)
+                safe_write(out / 'telnet_dbase.xml', clear_xml)
+                saved_internal_dbase = True
+            except (OSError, ValueError, ET.ParseError, struct.error, zlib.error) as exc:
+                Progress.warn(f'Internal DB decryption unavailable: {type(exc).__name__}: {exc}')
     except KeyboardInterrupt:
-        warn('Interrupted.')
-        return 130
-    except EOFError:
-        warn('Input closed before all required answers were entered.')
-    except (OSError, ValueError, struct.error) as exc:
-        warn(str(exc))
-    return 1
+        interrupted = True
+        Progress.warn('Collection interrupted; proceeding to Telnet cleanup')
+    except (requests.RequestException, ValueError, OSError, TimeoutError, ConnectionError) as exc:
+        Progress.warn(f'Telnet collection unavailable: {type(exc).__name__}: {exc}')
+        internal_text = internal_text or f'Telnet unavailable: {type(exc).__name__}\n'
+    finally:
+        # Release interactive session *before* closing the listener.
+        if shell is not None:
+            try:
+                shell.close()
+            except OSError as exc:
+                Progress.warn(f'Telnet TCP disconnect failed: {exc}')
+        if existing_socket is not None:
+            existing_socket.close()
+        try:
+            safe_write(out / 'telnet_show2.txt', internal_text.encode('utf-8'))
+            saved_show2 = True
+        except OSError as exc:
+            Progress.warn(f'Could not save Telnet output: {exc}')
+
+    output_files = []
+    if saved_show2:
+        output_files.append('telnet_show2.txt')
+    if saved_internal_dbase:
+        output_files.append('telnet_dbase.xml')
+    if output_files:
+        Progress.ok(', '.join(output_files))
+
+    Progress.stage(4, 'Telnet cleanup')
+    verified_or_kept = False
+    try:
+        verified_or_kept = finish_telnet(ip, out, credentials, factory,
+                                         admin_password, access_confirmed,
+                                         profile_name)
+    finally:
+        if factory is not None:
+            factory.http.close()
+
+    Progress.finish(out, ('INTERRUPTED' if interrupted else
+                          'COMPLETE' if verified_or_kept else 'WITH WARNINGS'))
+    return 130 if interrupted else 0 if verified_or_kept else 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description='Export ZTE configuration or pack WEB XML into a Type-6 backup.')
+    parser.add_argument('backup', nargs='?', type=Path,
+                        help='Offline input: WEB .cfg or native Type-6 DB to decrypt, '
+                             'WEB XML or its export directory to pack.')
+    parser.add_argument('--profile', choices=sorted(WEB_PROFILES), default=DEFAULT_PROFILE,
+                        help='WEB endpoint profile (online mode).')
+    args = parser.parse_args()
+    if args.backup:
+        return offline(args.backup)
+    return online(args.profile)
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print('\nInterrupted.', file=sys.stderr)
+        raise SystemExit(130)
+    except EOFError:
+        Progress.warn('Input closed before all required answers were entered.')
+        raise SystemExit(1)

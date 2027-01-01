@@ -49,6 +49,20 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(w.report.isChecked())
         self.assertEqual((w.password.text(), w.confirm.text()), ('', ''))
 
+    def test_web_action_is_independent_of_the_console(self):
+        w = self.window
+        self.assertIn('WEB', w.heading.text())
+        w.password.setText('example')
+        w.dest.setText(str(self.folder))
+        with patch.object(gui, 'export_web', return_value=gui.Result(self.folder)) as web:
+            w.action.click()
+            self.assertTrue(w.worker.wait(5000))
+            self.app.processEvents()
+            web.assert_called_once()
+        self.assertEqual(w.password.text(), '')
+        self.assertEqual(w.folder, self.folder)
+        self.assertEqual(w.status.objectName(), 'success')
+
     def test_mismatched_passwords_do_not_start_a_job(self):
         w = self.window
         w.tabs.button(gui.REBUILD).click()

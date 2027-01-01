@@ -19,7 +19,6 @@ class WebTests(unittest.TestCase):
 
         def signed_in(router, username, password):
             router.tmp_token = 'test-session'
-            return '2'
 
         self.login = self.enterContext(patch.object(web.Router, 'login', autospec=True,
                                                      side_effect=signed_in))
@@ -31,8 +30,7 @@ class WebTests(unittest.TestCase):
         return web.export_web('192.168.1.1', ' reader ', ' test password ', self.folder, **kwargs)
 
     def test_one_account_no_optional_requests_or_reports_by_default(self):
-        result, admin = self.export()
-        self.assertFalse(admin)
+        result = self.export()
         self.session.assert_called_once()
         self.login.assert_called_once()
         self.assertEqual(self.login.call_args.args[1:], ('reader', ' test password '))
@@ -68,7 +66,7 @@ class WebTests(unittest.TestCase):
     def test_logout_failure_preserves_output_and_other_warnings(self):
         self.http.post.side_effect = requests.Timeout('sensitive')
         with patch.object(web, 'save_web', return_value=web.Result(self.folder, 'First warning.')):
-            result, _ = self.export()
+            result = self.export()
         self.http.close.assert_called_once()
         self.assertEqual(result.path, self.folder)
         self.assertIn('First warning.', result.warning)
@@ -78,7 +76,7 @@ class WebTests(unittest.TestCase):
     def test_bad_optional_status_does_not_prevent_export(self):
         self.http.get.return_value.status_code = 200
         self.http.get.return_value.content = b'<broken'
-        result, _ = self.export(report=True)
+        result = self.export(report=True)
         self.http.get.assert_called_once()
         self.http.close.assert_called_once()
         self.assertEqual((result.path / 'webcfg_dbase.xml').read_bytes(), b'<DB/>')

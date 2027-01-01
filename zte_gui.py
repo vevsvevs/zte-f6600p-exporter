@@ -19,8 +19,9 @@ from zte_web import export_web
 
 ROUTER, OPEN, REBUILD = range(3)
 PAGES = (
-    ('Router', 'Export from router', 'Export configuration',
-     'Use a trusted local network and the WEB login on the router label.'),
+    ('WEB export', 'Export WEB settings', 'Export WEB settings',
+     'This exports only the settings available to your WEB account.\n'
+     'For a full export including Telnet, use the console app.'),
     ('Open backup', 'Open a WEB backup', 'Extract configuration',
      'Decrypt a saved backup into a new folder. This runs offline.'),
     ('Rebuild backup', 'Rebuild a WEB backup', 'Create backup',
@@ -144,7 +145,7 @@ class Window(QWidget):
         super().__init__()
         self.worker = None
         self.folder = None
-        self.setWindowTitle('ZTE F6600P • Configuration Exporter')
+        self.setWindowTitle('ZTE F6600P • WEB Backup Tools')
         self.setObjectName('window')
         self.setStyleSheet(STYLE)
         self.setWindowIcon(app_icon())
@@ -165,13 +166,13 @@ class Window(QWidget):
         nav.addWidget(logo)
         nav.addSpacing(5)
         nav.addWidget(label('F6600P', 'brand'))
-        nav.addWidget(label('Configuration Exporter', 'caption'))
+        nav.addWidget(label('WEB Backup Tools', 'caption'))
         nav.addSpacing(24)
         self.tabs = QButtonGroup(self)
         for i, (name, *_) in enumerate(PAGES):
             if i in (ROUTER, OPEN):
                 nav.addSpacing(12)
-                nav.addWidget(label('NETWORK' if i == ROUTER else 'LOCAL FILES', 'group'))
+                nav.addWidget(label('ROUTER' if i == ROUTER else 'LOCAL WEB FILES', 'group'))
             tab = button(name, partial(self.select, i), 'nav')
             tab.setCheckable(True)
             self.tabs.addButton(tab, i)
@@ -316,8 +317,8 @@ class Window(QWidget):
         dest = Path(self.dest.text()).expanduser()
         report = self.report.isChecked()
         if self.page == ROUTER:
-            run = partial(export_web, self.ip.text().strip(), self.user.text(), password, dest, report)
-            return lambda: run()[0]
+            return partial(export_web, self.ip.text().strip(), self.user.text(),
+                           password, dest, report)
         if not self.source.text().strip():
             raise ValueError('Select an input file.')
         if self.page == REBUILD and self.confirm.text() != password:

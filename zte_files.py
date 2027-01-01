@@ -1,54 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Local backup operations shared by the console and the desktop app."""
+"""Local WEB backup operations for the desktop app."""
 from __future__ import annotations
 
 import datetime
-import hashlib
 import os
 import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
 from zte_backup import (
-    MAGIC, MAX_BACKUP_SIZE, MAX_CONFIG_SIZE, PAYLOAD_MAGIC, ZTE_IV,
-    decrypt_backup, pack_web_backup, unpack_zte_chunks,
+    MAGIC, MAX_BACKUP_SIZE, PAYLOAD_MAGIC, decrypt_backup, pack_web_backup,
 )
 from zte_report import make_credentials_text
-
-
-def decrypt_internal_config(blob: bytes, gpon_sn: str, router_mac: str) -> bytes:
-    """Decrypt the router's native Type-6 user DB without modifying the router.
-
-    This is NOT the WEB backup encryption: the key uses the router GPON serial
-    suffix and its own MAC1 (byte-reversed). The PC's MAC is irrelevant here.
-    """
-    if len(blob) < 88 or len(blob) > MAX_CONFIG_SIZE:
-        raise ValueError('Unexpected internal DB size')
-    magic, kind = struct.unpack_from('>II', blob)
-    if (magic, kind) != (PAYLOAD_MAGIC, 6):
-        raise ValueError('Internal file is not a raw Type-6 ZTE DB')
-    plain_len, cipher_len, following = struct.unpack_from('>III', blob, 60)
-    if (plain_len < 60 or cipher_len % 16 or plain_len > cipher_len or
-            cipher_len != len(blob)-72 or following != 0):
-        raise ValueError('Unexpected encrypted internal DB layout')
-
-    serial = gpon_sn.strip().upper()
-    if re.fullmatch(r'[A-Z]{4}[0-9A-F]{8}', serial):
-        serial = serial[4:]
-    if not re.fullmatch(r'[0-9A-F]{8}', serial):
-        raise ValueError('GPON serial suffix must contain exactly 8 hex digits')
-    mac_text = router_mac.replace(':', '').replace('-', '').strip()
-    if not re.fullmatch(r'[0-9A-Fa-f]{12}', mac_text):
-        raise ValueError('Router MAC1 is not a valid six-byte MAC')
-    key_material = serial + bytes.fromhex(mac_text)[::-1].hex()
-    key = hashlib.sha256(key_material.encode('ascii')).digest()
-    iv = hashlib.sha256(ZTE_IV).digest()[:16]
-    decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-    unwrapped = (decryptor.update(blob[72:]) + decryptor.finalize())[:plain_len]
-    return unpack_zte_chunks(unwrapped)
 
 
 def show2_value(raw_telnet: str, key: str) -> str | None:
@@ -194,8 +158,3 @@ def unpack_web(blob: bytes, password: str, parent: Path, report: bool = False) -
         raise ValueError('Enter the backup password')
     xml = decrypt_backup(blob, password)
     return save_web(parent, xml, blob, report)
-
-
-def unpack_native(blob: bytes, serial: str, mac: str, parent: Path) -> Result:
-    xml = decrypt_internal_config(blob, serial, mac)
-    return Result(save_xml(parent, 'telnet_dbase.xml', xml))
