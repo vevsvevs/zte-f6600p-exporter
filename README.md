@@ -18,7 +18,13 @@ python -m pip install -r requirements-gui.txt
 python zte_gui.py
 ```
 
-The launcher starts at 560×280 and expands into a 790×548 workspace when a configuration is opened. Start with the three source actions:
+The launcher starts at 560×280 and expands into a 790×548 workspace when a configuration is opened.
+
+![Workbench with a synthetic export, captured using Tk on Linux](docs/gui.png)
+
+See also the [compact launcher](docs/gui-launcher.png) and the [connection dialog](docs/gui-connect.png). All screenshots use synthetic data.
+
+Start with the three source actions:
 
 - **Connect to router** — enter the WEB login printed on the router label (or the administrator login). The default complete export follows the same automatic administrator and Telnet workflow as the console, after confirming you have permission to administer the device. You can choose WEB-only, report generation, output folder and whether to leave Telnet enabled.
 - **Open file** — select an encrypted WEB backup, native Type 6 database or XML. The format is detected; encrypted files prompt only for the required password or device identity. XML opens directly in the workspace.
